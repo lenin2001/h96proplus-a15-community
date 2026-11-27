@@ -5,11 +5,16 @@ authorise changes to any maintainer's live device.
 
 ## Start here
 
-Read README.md, STATUS.md, HISTORY.md, DEVELOPMENT.md and release-manifest.json.
+Read README.md, STATUS.md, HISTORY.md, DEVELOPMENT.md and release-manifest.json,
+then AI-HANDBOOK.md: the known traps of this board, build host and tools, each
+with its cause and symptom (Russian, like the other developer documents).
 The patch order is defined only by kernel/patches/series.json and
 aosp-patches/series.json, never by file numbers. The board layout the installer
 accepts lives in installer/boards/; run `python3 -m unittest discover -s
-installer/tests` after any change to installer/. The base revisions are pinned
+installer/tests` after any change to installer/, and `python3 -m unittest
+discover -s apps/tests` after any change to apps/. Third-party APKs are pinned
+in apps/apps.json and never committed; move a pin only with `apps/h96apps.py
+pin`, which verifies the official checksum and the unchanged signer. The base revisions are pinned
 there too: Linux v7.1 and AOSP android-15.0.0_r36; build helpers are in build/.
 Establish the actual checkout, effective source trees, installed artifacts
 when a device is available, and outstanding owner observations. Do not use

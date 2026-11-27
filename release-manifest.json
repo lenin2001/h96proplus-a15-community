@@ -44,13 +44,22 @@
   "artifacts": [],
   "installer": {
     "path": "installer/h96install.py",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "board_profile": "installer/boards/h96proplus-czs32v3.json",
+    "release_command": "python3 installer/h96install.py release-init --board h96proplus-czs32v3 --boot <boot.img> --vendor <vendor.raw.img> --system <system.raw.img> --dtb <board.dtb> --out <release-dir>",
     "dry_run_command": "python3 installer/h96install.py discover --target <rescue-ip>; then plan ... --out <plan>",
-    "install_command": "python3 installer/h96install.py install --plan <plan> --plan-sha256 <sha> ... (see installer/README.md)",
+    "install_command": "python3 installer/h96install.py install --plan <plan> --plan-sha256 <sha> ... (see INSTALL.md)",
     "partition_plan": "computed from the board definition and YOUR unit's MPT; no fixed offsets outside installer/boards",
+    "image_format_checks": "Android sparse images are always refused (the AOSP build output must be converted with simg2img); declared formats are enforced: boot = Android boot image, vendor/system = EROFS, dtb = FDT",
     "read_back_verification": true,
-    "tested": "31 host tests against a simulated eMMC; never run on hardware"
+    "tested": "38 host tests against a simulated eMMC; format detection also checked on real abootimg, mkfs.erofs, dtc and img2simg output; never run on hardware"
+  },
+  "third_party_apps": {
+    "pins_file": "apps/apps.json",
+    "tool": "apps/h96apps.py",
+    "binaries_included": false,
+    "pinned": "SmartTube Beta 32.85, VLC for Android 3.7.1, Aurora Store 4.8.4 (2026-11-27): official URL, size, SHA-256, package, versionCode and signing certificate",
+    "hardware": "these versions not tested on the device"
   },
   "data_policy": {
     "owner_userdata_included": false,
@@ -100,7 +109,7 @@
     "hardware_tests_file": null
   },
   "rollback": {
-    "instructions_file": "installer/README.md",
+    "instructions_file": "INSTALL.md",
     "method": "installer restore from the verified pre-install backup",
     "verified": false
   },
