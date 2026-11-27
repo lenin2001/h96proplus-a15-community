@@ -1,0 +1,105 @@
+{
+  "schema": 1,
+  "updated": "2026-11-27",
+  "device": {
+    "abi": "arm64-v8a",
+    "note": "Образ только 64-битный (core_64_bit_only.mk): сборки armeabi-v7a с нативным кодом на приставку не установятся."
+  },
+  "policy": "APK в репозитории не хранятся. Каждая запись закрепляет официальный адрес, размер, SHA-256, пакет и versionCode из самого APK и сертификат подписи; h96apps.py fetch отказывается от файла, если хоть одно не совпало.",
+  "apps": [
+    {
+      "id": "smarttube-beta",
+      "name": "SmartTube Beta",
+      "package": "org.smarttube.beta",
+      "version_name": "32.85",
+      "version_code": 2475,
+      "abi": "arm64-v8a",
+      "target_sdk": 34,
+      "url": "https://github.com/yuliskov/SmartTube/releases/download/32.85/SmartTube_beta_32.85_arm64-v8a.apk",
+      "file": "SmartTube_beta_32.85_arm64-v8a.apk",
+      "size": 26812689,
+      "sha256": "a8108b7eeca44287a0000983fb72bcfd512a76c4bf1cad66df1b6d9ce4c45ac1",
+      "checksum_source": "GitHub release asset digest",
+      "signer_sha256": "109735aa24fe85e2e1623ebb3b1ecc4bf4263f4c6374e4411d646bfa2eda482a",
+      "signer_reference": "Тот же сертификат (CN=Yurii L, O=SmartTube), что у SmartTube Beta 32.40-nightly-954, проверенной на приставке сопровождающего в сентябре 2026: обновление ставится поверх без потери данных.",
+      "license": "MIT",
+      "homepage": "https://github.com/yuliskov/SmartTube",
+      "source": {
+        "type": "github",
+        "repo": "yuliskov/SmartTube",
+        "prerelease": true,
+        "asset_regex": "^SmartTube_beta_(?P<ver>[0-9.]+)_arm64-v8a\\.apk$"
+      },
+      "role": "YouTube на телевизоре. Целевая ветка проекта — Beta, не Stable: у них разные пакеты и данные.",
+      "pinned": "2026-11-27",
+      "device_test": "не проверялась на приставке; на устройстве проверялась 32.40-nightly-954"
+    },
+    {
+      "id": "vlc",
+      "name": "VLC for Android",
+      "package": "org.videolan.vlc",
+      "version_name": "3.7.1",
+      "version_code": 13070106,
+      "abi": "arm64-v8a",
+      "target_sdk": 36,
+      "url": "https://get.videolan.org/vlc-android/3.7.1/VLC-Android-3.7.1-arm64-v8a.apk",
+      "file": "VLC-Android-3.7.1-arm64-v8a.apk",
+      "size": 47990842,
+      "sha256": "bea9ea0cdecfd8f461ef305d2afe5d1ac1459cfb9156acce2f615788a486de74",
+      "checksum_source": "VideoLAN .sha256 file next to the APK",
+      "signer_sha256": "c8768d2cea0c4b622e419b4b4715981946821e4ebc035fb41776cad395a7f68e",
+      "signer_reference": "Первое закрепление (27.11.2026): подписи v1, v2 и v3 одинаковы, файл совпал с опубликованным VideoLAN .sha256. Отдельной публикации отпечатка VideoLAN не найдено; дальше h96apps.py pin требует того же подписанта.",
+      "license": "GPL-2.0-or-later (приложение), LGPL-2.1-or-later (LibVLC)",
+      "homepage": "https://www.videolan.org/vlc/download-android.html",
+      "source": {
+        "type": "videolan",
+        "index": "https://get.videolan.org/vlc-android/",
+        "file_pattern": "VLC-Android-{ver}-arm64-v8a.apk"
+      },
+      "role": "Плеер локальных файлов и сетевых потоков; внешний плеер для Альфы.",
+      "pinned": "2026-11-27",
+      "device_test": "не проверялась на приставке; на устройстве проверялась 3.6.5"
+    },
+    {
+      "id": "aurora-store",
+      "name": "Aurora Store",
+      "package": "com.aurora.store",
+      "version_name": "4.8.4",
+      "version_code": 76,
+      "abi": "arm64-v8a",
+      "target_sdk": 37,
+      "url": "https://apt.izzysoft.de/fdroid/repo/com.aurora.store_76.apk",
+      "file": "com.aurora.store_76.apk",
+      "size": 9362660,
+      "sha256": "8a1ed9aa09631290da91cb793e0517b0f20dc70239ac94ae6682cd94f91a4bad",
+      "checksum_source": "нет в API канала; подлинность — по сертификату автора",
+      "signer_sha256": "4c626157ad02bda3401a7263555f68a79663fc3e13a4d4369a12570941aa280f",
+      "signer_reference": "Совпадает с отпечатком SHA-256 из README автора (gitlab.com/AuroraOSS/AuroraStore, раздел Certificate Fingerprints). Сборка с f-droid.org подписана ключом F-Droid (5c83c767…) и с этой записью не совпадёт — это ожидаемо.",
+      "license": "GPL-3.0-or-later",
+      "homepage": "https://gitlab.com/AuroraOSS/AuroraStore",
+      "source": {
+        "type": "fdroid",
+        "repo": "https://apt.izzysoft.de/fdroid",
+        "package": "com.aurora.store"
+      },
+      "role": "Установка приложений из Google Play без сервисов Google (например, MX Player). Вход анонимный или своим аккаунтом.",
+      "pinned": "2026-11-27",
+      "device_test": "не проверялась на приставке; у сопровождающего стояла (версия не записана)"
+    }
+  ],
+  "manual": [
+    {
+      "id": "alfa",
+      "name": "Альфа",
+      "package": "com.hd.videoboxalfa",
+      "tested_version": "1.5.0 (versionCode 20260809)",
+      "note": "Официальный источник проекту неизвестен, поэтому не закреплена: ставится владельцем самостоятельно. После установки выполните h96apps.py tune — без исключения deviceidle Android 15 рвёт прокси Альфы, когда она уходит в фон, и внешние плееры обрываются."
+    },
+    {
+      "id": "mx-player",
+      "name": "MX Player",
+      "package": "com.mxtech.videoplayer.ad",
+      "note": "Проприетарный, распространяется через Google Play — ставится через Aurora Store."
+    }
+  ]
+}
