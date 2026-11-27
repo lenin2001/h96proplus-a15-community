@@ -15,6 +15,7 @@ hashes, mounts, backups or the session journal are not exactly as expected.
   restore        write a verified backup back to its ranges (roll back an install)
   rescue-disarm  rename aml_autoscript on the SD card so that the loader boots the eMMC
   journal        show or abandon an interrupted session
+  release-init   offline: put your built images into a release directory with its manifest
 
 Exit status: 0 ok, 2 usage, 3 refused for safety, 4 transport error, 5 verification failed.
 Python 3.8+, standard library only.
@@ -27,6 +28,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import socket
 import struct
 import sys
@@ -34,9 +36,13 @@ import threading
 import time
 
 MIB = 1024 * 1024
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 FDT_MAGIC = b"\xd0\x0d\xfe\xed"
+SPARSE_MAGIC = b"\x3a\xff\x26\xed"      # Android sparse container (img2simg output): never a raw partition
+BOOT_MAGIC = b"ANDROID!"                # Android boot image header
+EROFS_MAGIC = b"\xe2\xe1\xf5\xe0"       # EROFS superblock at byte 1024
+EXT4_MAGIC = b"\x53\xef"                # ext2/3/4 superblock magic at byte 1080
 
 
 class Refused(Exception):
@@ -615,6 +621,40 @@ def load_json(path, what):
         raise Refused(f"cannot read {what} {path}: {e}")
 
 
+def image_format(path):
+    """What an image file holds: android-sparse, android-boot, fdt, erofs, ext4 or unknown."""
+    with open(path, "rb") as f:
+        head = f.read(1082)
+    if head[:4] == SPARSE_MAGIC:
+        return "android-sparse"
+    if head[:8] == BOOT_MAGIC:
+        return "android-boot"
+    if head[:4] == FDT_MAGIC:
+        return "fdt"
+    if head[1024:1028] == EROFS_MAGIC:
+        return "erofs"
+    if head[1080:1082] == EXT4_MAGIC:
+        return "ext4"
+    return "unknown"
+
+
+def check_image_format(board, target, name, path):
+    """Refuse content that cannot be what the target partition needs.
+
+    A sparse image is the normal output of an AOSP build, and dd-ing one into a partition
+    leaves an unmountable file system, so it is refused everywhere. Targets that declare a
+    "format" in the board description must hold exactly that.
+    """
+    fmt = image_format(path)
+    if fmt == "android-sparse":
+        raise Refused(f"{name}: Android sparse image. The partition needs the raw image: "
+                      f"simg2img {name} {os.path.splitext(name)[0]}.raw.img")
+    want = "fdt" if target == "dtb" else (board.get("targets", {}).get(target) or {}).get("format")
+    if want and fmt != want:
+        raise Refused(f"{name}: holds {fmt}, target {target} needs {want}")
+    return fmt
+
+
 def make_plan(board, profile, manifest, artifacts_dir, first_install=False, wipe_data=False,
               chunk=256 * MIB):
     if profile.get("board") != board["id"]:
@@ -645,10 +685,10 @@ def make_plan(board, profile, manifest, artifacts_dir, first_install=False, wipe
             raise Refused(f"{name}: size {os.path.getsize(path)} != manifest {size}")
         if sha256_file(path) != sha:
             raise Refused(f"{name}: SHA-256 does not match the manifest")
+        if target != "dtb" and target not in board["targets"]:
+            raise Refused(f"target {target!r} is not writable on board {board['id']}")
+        check_image_format(board, target, name, path)
         if target == "dtb":
-            with open(path, "rb") as f:
-                if f.read(4) != FDT_MAGIC:
-                    raise Refused(f"{name}: not a flattened device tree")
             limit = board["dtb"]["records"][0]["size"] - board["dtb"]["footer_bytes"]
             if size > limit:
                 raise Refused(f"{name}: {size} bytes exceed the DTB record payload ({limit})")
@@ -656,8 +696,6 @@ def make_plan(board, profile, manifest, artifacts_dir, first_install=False, wipe
                 steps.append({"op": "dtb", "target": "dtb", "file": name, "sha256": sha, "size": size,
                               "offset": off, "range": [off, off + size], "record": [off, off + rsize]})
             continue
-        if target not in board["targets"]:
-            raise Refused(f"target {target!r} is not writable on board {board['id']}")
         poff, psize = part_of(board, board["targets"][target]["partition"], disk)
         if size > psize:
             raise Refused(f"{name}: {size} bytes exceed partition {target} ({psize})")
@@ -708,13 +746,69 @@ def make_plan(board, profile, manifest, artifacts_dir, first_install=False, wipe
     return plan, sha256_bytes(canonical(plan).encode())
 
 
+RELEASE_NAMES = {"boot": "boot.img", "vendor": "vendor.img", "system": "system.img", "dtb": "dtb.img"}
+
+
+def make_release(board, sources, out_dir, release_id=None, log=print):
+    """Copy built images into a new release directory and write its release-manifest.json.
+
+    `sources` maps target -> image path. Every image is checked the way `plan` will check it
+    (content format, size limit) before anything is copied; each copy is hashed again.
+    """
+    if not sources:
+        raise Refused("name at least one image: --boot, --vendor, --system, --dtb")
+    checked = []
+    for target, src in sources.items():
+        if not os.path.isfile(src):
+            raise Refused(f"{src}: no such file")
+        fmt = check_image_format(board, target, os.path.basename(src), src)
+        if target == "dtb":
+            limit = board["dtb"]["records"][0]["size"] - board["dtb"]["footer_bytes"]
+        else:
+            if target not in board["targets"]:
+                raise Refused(f"target {target!r} is not writable on board {board['id']}")
+            pname = board["targets"][target]["partition"]
+            limit = next((p["size"] for p in board["mpt"]["partitions"] if p["name"] == pname), None)
+            if not isinstance(limit, int):
+                raise Refused(f"partition {pname} has no fixed size on board {board['id']}")
+        size = os.path.getsize(src)
+        if size > limit:
+            raise Refused(f"{src}: {size} bytes exceed {target} ({limit})")
+        checked.append((target, src, RELEASE_NAMES[target], size, fmt))
+    if os.path.exists(out_dir) and os.listdir(out_dir):
+        raise Refused(f"{out_dir} is not empty - choose a new directory")
+    os.makedirs(out_dir, exist_ok=True)
+    arts = []
+    for target, src, name, size, fmt in checked:
+        dst = os.path.join(out_dir, name)
+        want = sha256_file(src)
+        shutil.copyfile(src, dst)
+        sha = sha256_file(dst)
+        if sha != want or os.path.getsize(dst) != size:
+            raise VerifyFailed(f"{dst}: the copy differs from {src}")
+        arts.append({"name": name, "target": target, "size": size, "sha256": sha, "format": fmt})
+        log(f"{target:<7} {name:<11} {size:>11} bytes  {fmt:<12} sha256 {sha}")
+    manifest = {"release_id": release_id or "self-built-" + datetime.date.today().isoformat(),
+                "supported_boards": [board["id"]], "artifacts": arts, "created": now(),
+                "tool": f"h96install {VERSION}", "note": "built locally from source, not a published release"}
+    path = os.path.join(out_dir, "release-manifest.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f, indent=1)
+    return manifest, path
+
+
 def describe_plan(plan, sha):
     lines = [f"plan {sha}", f"board {plan['board']}, eMMC {plan['emmc_bytes']} bytes, "
                             f"first install: {plan['first_install']}, release: {plan['release']}"]
     for s in plan["steps"]:
         lo, hi = s["range"]
-        what = {"write": f"write {s['file']}", "dtb": f"write DTB payload {s['file']} (record footer kept)",
-                "wipe": "ZERO (erases your data partition head)"}[s["op"]]
+        # a wipe step has no file: build only the text of this step's own kind
+        if s["op"] == "write":
+            what = f"write {s['file']}"
+        elif s["op"] == "dtb":
+            what = f"write DTB payload {s['file']} (record footer kept)"
+        else:
+            what = "ZERO (erases your data partition head)"
         lines.append(f"  {s['target']:<7} {what:<52} bytes {lo}..{hi} ({(hi - lo) / MIB:.2f} MiB)")
     lines.append("backup required first:")
     for b in plan["backup"]:
@@ -1076,6 +1170,13 @@ def main(argv=None):
     p.add_argument("--board", required=True)
     p.add_argument("--confirm-cid", required=True, help="the CID printed by 'discover', typed by you")
     p.add_argument("--out", required=True)
+    p = sub.add_parser("release-init")
+    p.add_argument("--board", required=True)
+    for t in RELEASE_NAMES:
+        p.add_argument(f"--{t}", help="the kernel build's meson-gxm-h96proplus.dtb" if t == "dtb"
+                       else f"built {t} image (raw, not the sparse build output)")
+    p.add_argument("--release-id")
+    p.add_argument("--out", required=True, help="new or empty directory")
     p = sub.add_parser("plan")
     p.add_argument("--profile", required=True)
     p.add_argument("--manifest", required=True)
@@ -1130,6 +1231,13 @@ def main(argv=None):
                 write_journal(a.profile, j)
             print(json.dumps(j, indent=1))
             return 0
+        if a.cmd == "release-init":
+            sources = {t: getattr(a, t) for t in RELEASE_NAMES if getattr(a, t)}
+            m, path = make_release(board_by_id(a.board), sources, a.out, a.release_id)
+            print(f"release manifest written: {path}")
+            if len(m["artifacts"]) < len(RELEASE_NAMES):
+                print("note: a first install needs all four images (boot, vendor, system, dtb)")
+            return 0
         if a.cmd == "plan":
             profile = load_json(a.profile, "profile")
             board = board_by_id(profile.get("board"))
@@ -1137,9 +1245,10 @@ def main(argv=None):
                                   a.first_install, a.wipe_data, a.chunk_mib * MIB)
             if os.path.exists(a.out):
                 raise Refused(f"{a.out} exists - choose a new file")
+            text = describe_plan(plan, sha)          # before writing: no plan file without its summary
             with open(a.out, "w", encoding="utf-8") as f:
                 json.dump(plan, f, indent=1)
-            print(describe_plan(plan, sha))
+            print(text)
             print(f"\nreview the plan above, then pass --plan-sha256 {sha}")
             return 0
         remote = Remote(TelnetRunner(a.target, a.port))

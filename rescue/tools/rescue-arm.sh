@@ -1,7 +1,7 @@
 #!/bin/bash
 # Arm the SD rescue card from a running system of THIS project (root adb), then reboot into it.
 # arm = aml_autoscript.off -> aml_autoscript, create RESCUE.TAG on the card's FAT partition.
-# Disarm afterwards from the rescue with:  installer/h96-install.py rescue-disarm ...
+# Disarm afterwards from the rescue with:  installer/h96install.py rescue-disarm ...
 #
 #   ANDROID_SERIAL=<box>:5555 rescue/tools/rescue-arm.sh
 set -eu

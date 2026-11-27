@@ -7,7 +7,9 @@ small shims. Run on Linux or WSL:
 
     python3 -m unittest discover -s installer/tests -v
 """
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -42,6 +44,30 @@ REAL_TABLE = [("bootloader", 0, 4194304, 0), ("reserved", 37748736, 67108864, 0)
               ("data", 3074424832, 12559843328, 4)]
 REAL_DISK = 15634268160
 REAL_CHECKSUM = 98639767
+
+
+def boot_image(n):
+    return h.BOOT_MAGIC + os.urandom(n - len(h.BOOT_MAGIC))
+
+
+def erofs_image(n):
+    b = bytearray(os.urandom(n))
+    b[:8] = bytes(8)                      # no other magic at offset 0
+    b[1024:1028] = h.EROFS_MAGIC
+    return bytes(b)
+
+
+def sparse_image(n):
+    return h.SPARSE_MAGIC + os.urandom(n - len(h.SPARSE_MAGIC))
+
+
+def formatted_board():
+    """The scaled board with the content formats the real board declares."""
+    b = scaled_board()
+    b["targets"]["boot"]["format"] = "android-boot"
+    b["targets"]["vendor"]["format"] = "erofs"
+    b["targets"]["system"]["format"] = "erofs"
+    return b
 
 
 def scaled_board():
@@ -296,6 +322,11 @@ class TestLayout(unittest.TestCase):
         with self.assertRaises(h.Refused):
             h.parse_mpt(b"\0" * 1536)
 
+    def test_real_board_declares_image_formats(self):
+        board = h.load_board(os.path.join(os.path.dirname(HERE), "boards", "h96proplus-czs32v3.json"))
+        self.assertEqual({t: v.get("format") for t, v in board["targets"].items()},
+                         {"boot": "android-boot", "vendor": "erofs", "system": "erofs"})
+
 
 class TestDiscoverAndPlan(Base):
     def test_discover_matches_and_ignores_boot0(self):
@@ -345,6 +376,27 @@ class TestDiscoverAndPlan(Base):
         prof = self.profile()
         with self.assertRaises(h.Refused):
             h.make_plan(self.board, prof, self.manifest(self.standard()[:2]), self.art, first_install=True)
+
+    def test_plan_refuses_sparse_image_even_without_declared_format(self):
+        prof = self.profile()
+        arts = [self.artifact("system.img", sparse_image(MIB), "system")]
+        with self.assertRaisesRegex(h.Refused, "simg2img"):
+            h.make_plan(self.board, prof, self.manifest(arts), self.art)
+
+    def test_plan_enforces_declared_formats(self):
+        prof = self.profile()
+        board = formatted_board()
+        for name, target, data in (("system.img", "system", os.urandom(MIB)),
+                                   ("vendor.img", "vendor", boot_image(MIB)),
+                                   ("boot.img", "boot", erofs_image(MIB))):
+            with self.assertRaisesRegex(h.Refused, "needs", msg=name):
+                h.make_plan(board, prof, self.manifest([self.artifact(name, data, target)]), self.art)
+        arts = [self.artifact("boot.img", boot_image(3 * MIB), "boot"),
+                self.artifact("vendor.img", erofs_image(5 * MIB), "vendor"),
+                self.artifact("system.img", erofs_image(7 * MIB), "system"),
+                self.artifact("dtb.img", h.FDT_MAGIC + os.urandom(20000), "dtb")]
+        plan, _ = h.make_plan(board, prof, self.manifest(arts), self.art, first_install=True, wipe_data=True)
+        self.assertEqual(sorted({s["target"] for s in plan["steps"]}), ["boot", "data", "dtb", "system", "vendor"])
 
 
 class TestInstall(Base):
@@ -543,6 +595,91 @@ class TestRescueCard(Base):
         open(os.path.join(self.box.root, "sd", "aml_autoscript.off"), "w").close()
         with self.assertRaises(h.Refused):
             self.r.sd_disarm()
+
+
+class TestRelease(unittest.TestCase):
+    """release-init is offline; it runs on any OS."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="h96rel-")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.board = formatted_board()
+        self.src = {}
+        for target, data in (("boot", boot_image(3 * MIB)), ("vendor", erofs_image(5 * MIB)),
+                             ("system", erofs_image(7 * MIB)), ("dtb", h.FDT_MAGIC + os.urandom(20000))):
+            path = os.path.join(self.tmp, f"built-{target}.bin")
+            with open(path, "wb") as f:
+                f.write(data)
+            self.src[target] = path
+
+    def release(self, sources, out="release"):
+        return h.make_release(self.board, sources, os.path.join(self.tmp, out), "test-release",
+                              log=lambda *a: None)
+
+    def test_release_then_plan(self):
+        manifest, path = self.release(self.src)
+        rel = os.path.dirname(path)
+        self.assertEqual(sorted(a["name"] for a in manifest["artifacts"]),
+                         ["boot.img", "dtb.img", "system.img", "vendor.img"])
+        for a in manifest["artifacts"]:
+            with open(self.src[a["target"]], "rb") as f:
+                self.assertEqual(hashlib.sha256(f.read()).hexdigest(), a["sha256"])
+        profile = {"board": BOARD_ID, "emmc": {"bytes": DISK, "cid": CID}, "mpt_sha256": "0" * 64}
+        with open(path, encoding="utf-8") as f:
+            plan, _ = h.make_plan(self.board, profile, json.load(f), rel, first_install=True, wipe_data=True)
+        self.assertEqual(len([s for s in plan["steps"] if s["op"] == "dtb"]), 2)
+
+    def test_cli_release_init_then_first_install_plan(self):
+        # the documented user path, through main(): this is where printing a wipe step used to crash
+        bdir = os.path.join(self.tmp, "boards")
+        os.makedirs(bdir)
+        with open(os.path.join(bdir, BOARD_ID + ".json"), "w") as f:
+            json.dump(self.board, f)
+        os.environ["H96INSTALL_BOARDS"] = bdir
+        self.addCleanup(os.environ.pop, "H96INSTALL_BOARDS", None)
+        rel = os.path.join(self.tmp, "release")
+        args = ["release-init", "--board", BOARD_ID, "--out", rel]
+        for t, p in self.src.items():
+            args += [f"--{t}", p]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(h.main(args), 0)
+        prof = os.path.join(self.tmp, "my.profile.json")
+        with open(prof, "w") as f:
+            json.dump({"board": BOARD_ID, "emmc": {"bytes": DISK, "cid": CID}, "mpt_sha256": "0" * 64}, f)
+        plan_path = os.path.join(self.tmp, "first.plan.json")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = h.main(["plan", "--profile", prof, "--manifest", os.path.join(rel, "release-manifest.json"),
+                         "--artifacts", rel, "--first-install", "--wipe-data", "--out", plan_path])
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("ZERO (erases your data partition head)", text)
+        self.assertRegex(text, r"--plan-sha256 [0-9a-f]{64}")
+        self.assertTrue(os.path.isfile(plan_path))
+
+    def test_release_refuses_sparse_and_writes_nothing(self):
+        sparse = os.path.join(self.tmp, "system-sparse.img")
+        with open(sparse, "wb") as f:
+            f.write(sparse_image(MIB))
+        out = os.path.join(self.tmp, "release")
+        with self.assertRaisesRegex(h.Refused, "simg2img"):
+            self.release(dict(self.src, system=sparse))
+        self.assertFalse(os.path.exists(out))
+
+    def test_release_refuses_wrong_format_oversize_and_used_directory(self):
+        with self.assertRaises(h.Refused):
+            self.release(dict(self.src, vendor=self.src["boot"]))           # boot image into vendor
+        big = os.path.join(self.tmp, "big.img")
+        with open(big, "wb") as f:
+            f.write(boot_image(8 * MIB + 1))                                  # scaled boot is 8 MiB
+        with self.assertRaises(h.Refused):
+            self.release({"boot": big})
+        self.release({"boot": self.src["boot"]}, out="used")
+        with self.assertRaises(h.Refused):
+            self.release({"boot": self.src["boot"]}, out="used")            # never overwrites a release
+        with self.assertRaises(h.Refused):
+            self.release({})
 
 
 if __name__ == "__main__":

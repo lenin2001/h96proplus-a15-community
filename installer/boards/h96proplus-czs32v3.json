@@ -29,9 +29,9 @@
     ]
   },
   "targets": {
-    "boot":   {"partition": "boot",   "note": "Android boot image v0: gzip Image + ramdisk (fstab.emmc), <= 32 MiB"},
-    "vendor": {"partition": "cache",  "note": "stock 'cache' slot reused as vendor (EROFS)"},
-    "system": {"partition": "system", "note": "EROFS system image"}
+    "boot":   {"partition": "boot",   "format": "android-boot", "note": "Android boot image v0: gzip Image + ramdisk (fstab.emmc), <= 32 MiB"},
+    "vendor": {"partition": "cache",  "format": "erofs", "note": "stock 'cache' slot reused as vendor (EROFS); raw image, not the sparse build output"},
+    "system": {"partition": "system", "format": "erofs", "note": "EROFS system image; raw image, not the sparse build output"}
   },
   "data": {
     "partition": "data",
