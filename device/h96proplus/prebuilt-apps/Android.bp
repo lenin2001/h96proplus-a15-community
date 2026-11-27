@@ -7,8 +7,9 @@
 // Third-party launchers are deliberately absent from public builds:
 //   * Google LeanbackLauncher 2.8 (2016) is proprietary;
 //   * Monet-Launcher (github.com/Klevico/Monet-Launcher), which the
-//     maintainer's unit used, publishes no licence.
-// Users who want either install it themselves after first boot.
+//     maintainer's unit uses, publishes no licence.
+// Monet is installed after first boot by apps/h96apps.py (pinned official
+// release, HOME role); MovieLauncher stays installed as the fallback.
 //
 // Input: the UNSIGNED Gradle release output (app-release-unsigned.apk).
 // Neither presigned nor preprocessed: the AOSP build zip-aligns it and signs

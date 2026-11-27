@@ -9,9 +9,12 @@ certificate it is signed with. This tool keeps those pins honest:
   check                     compare the pins with the latest releases on the official channels
   pin [--only ID]           move pins to the latest official release (maintainer action)
   fetch --out DIR           download the pinned APKs and verify every pinned property
-  install --serial S --dir DIR
-                            install the verified APKs on a running box over adb
-  tune --serial S           per-app settings this build needs (Alfa: external players)
+  install --serial S --dir DIR [--keep-home]
+                            install the verified APKs on a running box over adb and make the
+                            pinned launcher ("home": true) the home screen
+  tune --serial S [--keep-freezer]
+                            settings Alfa's external players need on Android 15
+  status --serial S         read-only: what of this list is on the box, the home screen, Alfa
 
 Standard library only, Python 3.8+, Linux, macOS or Windows.
 Exit status: 0 ok, 2 usage, 3 refused, 4 network or adb error, 5 verification failed.
@@ -31,13 +34,15 @@ import urllib.error
 import urllib.request
 import zipfile
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PINS = os.path.join(HERE, "apps.json")
 USER_AGENT = f"h96apps/{VERSION} (+https://github.com/lenin2001/h96proplus-a15-community)"
 MIB = 1 << 20
 # Android 15 refuses packages that target an older SDK unless adb asks to bypass the block.
 MIN_INSTALLABLE_TARGET_SDK = 24
+# The home screen is a role since Android 10; RoleManager keeps it across reboots and updates.
+HOME_ROLE = "android.app.role.HOME"
 
 
 class Refused(Exception):
@@ -394,6 +399,11 @@ def load_pins(path):
             raise Refused(f"pin {a['id']}: size and version_code must be integers")
         if not re.match(r"^[A-Za-z0-9._-]+\.apk$", a["file"]) or not a["url"].startswith("https://"):
             raise Refused(f"pin {a['id']}: unsafe file name or non-HTTPS URL")
+        if not isinstance(a.get("home", False), bool):
+            raise Refused(f"pin {a['id']}: 'home' must be true or false")
+    homes = [a["id"] for a in pins["apps"] if a.get("home")]
+    if len(homes) > 1:
+        raise Refused("only one pinned app can be the home screen, found: " + ", ".join(homes))
     return pins
 
 
@@ -481,10 +491,24 @@ class Adb:
                                "dialog on the TV (tick 'Always allow'), then run the command again")
             raise NetError(f"{self.serial} is not reachable over adb ({state.strip() or 'no answer'})")
 
-    def installed_version(self, package):
+    def package_version(self, package):
+        """(versionCode, versionName) of the installed package, (None, None) if it is absent.
+        For an updated system app the first entry dumpsys prints is the active (updated) one."""
         out = self.shell(f"dumpsys package {package}", check=False)
-        m = re.search(r"versionCode=(\d+)", out)
-        return int(m.group(1)) if m else None
+        vc = re.search(r"versionCode=(\d+)", out)
+        vn = re.search(r"versionName=(\S+)", out)
+        return (int(vc.group(1)) if vc else None), (vn.group(1) if vn and vc else None)
+
+    def installed_version(self, package):
+        return self.package_version(package)[0]
+
+    def home_holders(self):
+        """Packages holding the HOME role for user 0 (normally exactly one)."""
+        out = self.run("shell", f"cmd role get-role-holders --user 0 {HOME_ROLE}", timeout=60)[1]
+        return [p.strip() for p in out.split(";") if p.strip()]
+
+    def set_home(self, package):
+        self.run("shell", f"cmd role add-role-holder --user 0 {HOME_ROLE} {package}", timeout=60)
 
 
 def install_action(app, installed_vc):
@@ -622,11 +646,32 @@ def cmd_install(args):
         if now_vc != app["version_code"]:
             raise VerifyFailed(f"{app['id']}: the box reports versionCode {now_vc}, pinned {app['version_code']}")
         print(f"{app['id']}: installed, versionCode {now_vc}")
+    home = next((app for app, _, _ in ready if app.get("home")), None)
+    if home and args.keep_home:
+        print(f"{home['id']}: home screen left as it is (--keep-home): {', '.join(box.home_holders()) or 'unset'}")
+    elif home:
+        make_home(box, home, args.serial)
     for m in pins.get("manual", []):
         print(f"manual: {m['name']} ({m['package']}) — {m.get('note', '')}")
 
 
+def make_home(box, app, serial):
+    """Give the HOME role to the pinned launcher; the image's own launcher stays installed as fallback."""
+    before = box.home_holders()
+    if before == [app["package"]]:
+        print(f"{app['id']}: already the home screen")
+        return
+    box.set_home(app["package"])
+    after = box.home_holders()
+    if after != [app["package"]]:
+        raise VerifyFailed(f"{app['id']}: after the change the home screen is {', '.join(after) or 'unset'}")
+    undo = (f"adb -s {serial} shell cmd role add-role-holder --user 0 {HOME_ROLE} {before[0]}" if before
+            else "choose the launcher on the box when HOME asks")
+    print(f"{app['id']}: now the home screen (was {', '.join(before) or 'unset'}). Undo: {undo}")
+
+
 ALFA = "com.hd.videoboxalfa"
+FREEZER = "cached_apps_freezer"
 
 
 def cmd_tune(args):
@@ -635,14 +680,59 @@ def cmd_tune(args):
     if box.installed_version(ALFA) is None:
         print(f"{ALFA} is not installed: nothing to tune")
         return
-    # Android 15 cuts the network of background apps; Alfa's local proxy feeds external players
-    # (VLC, MX) while Alfa is in the background, so it needs the deviceidle exemption.
+    # 1. Android 15 cuts the network of background apps; Alfa's local proxy feeds external players
+    #    (VLC, MX) while Alfa is in the background, so it needs the deviceidle exemption.
     box.shell(f"cmd deviceidle whitelist +{ALFA}")
     listing = box.shell("cmd deviceidle whitelist")
     if ALFA not in listing:
         raise VerifyFailed("the deviceidle exemption did not take effect")
     print(f"{ALFA}: deviceidle exemption set (survives reboot). Undo: "
           f"adb -s {args.serial} shell cmd deviceidle whitelist -{ALFA}")
+    # 2. About two minutes after an external player takes the foreground, the cached-app freezer
+    #    stops Alfa's process and with it the proxy: seeking dies, then the video ends early.
+    #    Android has no per-app exemption, so the maintainer's unit runs with the freezer off.
+    if args.keep_freezer:
+        print(f"{FREEZER} left as it is (--keep-freezer): long external playback from Alfa may stop")
+        return
+    box.shell(f"settings put global {FREEZER} disabled")
+    if box.shell(f"settings get global {FREEZER}").strip() != "disabled":
+        raise VerifyFailed(f"{FREEZER} did not change")
+    print(f"{FREEZER}=disabled: the freezer is off for ALL apps, as on the maintainer's unit; reboot once "
+          f"so that it surely applies. Undo: adb -s {args.serial} shell settings delete global {FREEZER}")
+
+
+def cmd_status(args):
+    """Read-only report: the pinned and manual apps on the box, the home screen and Alfa's settings."""
+    pins = load_pins(args.pins)
+    box = Adb(args.serial, args.adb)
+    box.connect()
+    print(f"{'build':<15} {box.shell('getprop ro.build.fingerprint', check=False)}")
+    print(f"{'kernel':<15} {box.shell('uname -v', check=False)}")
+    for app in pins["apps"]:
+        vc, vn = box.package_version(app["package"])
+        if vc is None:
+            state = "not installed"
+        elif vc == app["version_code"]:
+            state = "same as the pin"
+        else:
+            state = (f"{'older' if vc < app['version_code'] else 'newer'} than the pin "
+                     f"{app['version_name']} ({app['version_code']})")
+        print(f"{app['id']:<15} {vn or '-'} ({vc if vc is not None else '-'}): {state}")
+    for m in pins.get("manual", []):
+        vc, vn = box.package_version(m["package"])
+        print(f"{m['id']:<15} " + (f"{vn or '-'} ({vc}), installed by hand" if vc is not None
+                                   else "not installed (installed by hand)"))
+    holders = box.home_holders()
+    home = next((a for a in pins["apps"] if a.get("home")), None)
+    note = ""
+    if home:
+        note = " (the pinned launcher)" if holders == [home["package"]] else f" (pinned launcher: {home['package']})"
+    print(f"{'home screen':<15} {', '.join(holders) or 'unset'}{note}")
+    if box.installed_version(ALFA) is not None:
+        exempt = ALFA in box.shell("cmd deviceidle whitelist", check=False)
+        freezer = box.shell(f"settings get global {FREEZER}", check=False).strip()
+        print(f"{'alfa settings':<15} deviceidle exemption {'set' if exempt else 'MISSING'}, {FREEZER}={freezer}"
+              + ("" if exempt and freezer == "disabled" else "  -> run: h96apps.py tune"))
 
 
 def _utf8_output():
@@ -674,16 +764,21 @@ def main(argv=None):
     p = sub.add_parser("fetch")
     p.add_argument("--only", nargs="*")
     p.add_argument("--out", required=True)
-    for name in ("install", "tune"):
+    for name in ("install", "tune", "status"):
         p = sub.add_parser(name)
         p.add_argument("--serial", required=True, help="the box over network adb, e.g. 192.168.1.50:5555")
         p.add_argument("--adb", default="adb")
         if name == "install":
             p.add_argument("--dir", required=True, help="directory filled by 'fetch'")
             p.add_argument("--only", nargs="*")
+            p.add_argument("--keep-home", action="store_true",
+                           help="do not make the pinned launcher the home screen")
+        if name == "tune":
+            p.add_argument("--keep-freezer", action="store_true",
+                           help="leave the cached-app freezer on (system-wide setting)")
     args = ap.parse_args(argv)
     handlers = {"inspect": cmd_inspect, "check": cmd_check, "pin": cmd_pin, "fetch": cmd_fetch,
-                "install": cmd_install, "tune": cmd_tune}
+                "install": cmd_install, "tune": cmd_tune, "status": cmd_status}
     try:
         return handlers[args.cmd](args) or 0
     except Refused as e:

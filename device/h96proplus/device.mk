@@ -691,10 +691,12 @@ PRODUCT_LOCALES := ru_RU en_US
 # (launcher/, Kotlin, no permissions, no network). Build it BEFORE the image
 # so that prebuilt-apps/MovieLauncher.apk exists — see launcher/README.md.
 #
-# History (maintainer's unit, not a public build input): from 2026-08-31 the
-# maintainer used Monet-Launcher 1.0.76 (github.com/Klevico/Monet-Launcher).
-# That repository publishes no licence, so its APK is neither redistributed
-# nor referenced here; install it yourself after first boot if you want it.
+# The maintainer's unit (REFERENCE-UNIT.md) carries Monet-Launcher 1.0.76
+# (github.com/Klevico/Monet-Launcher) in /system/app as its only launcher,
+# since 2026-08-31. That repository publishes no licence, so its APK is not
+# redistributed and not built into public images. apps/h96apps.py install
+# downloads the pinned official release on the user's computer, installs it
+# over adb and gives it the HOME role; MovieLauncher stays as the fallback.
 # Google's LeanbackLauncher 2016 build is proprietary and is not used either.
 #
 # Launcher3QuickStep from the base AOSP profile crash-looped on this TV build

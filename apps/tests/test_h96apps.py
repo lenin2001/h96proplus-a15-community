@@ -3,6 +3,7 @@
 
     python3 -m unittest discover -s apps/tests -v
 """
+import contextlib
 import copy
 import hashlib
 import io
@@ -299,6 +300,162 @@ class TestInspectAndPins(TmpDir):
                 h.load_pins(self.write_pins([bad]))
         with self.assertRaises(h.Refused):
             h.load_pins(self.write_pins([good, dict(good)]))                     # duplicate id
+        h.load_pins(self.write_pins([dict(good, home=True), dict(good, id="other")]))
+        with self.assertRaises(h.Refused):
+            h.load_pins(self.write_pins([dict(good, home="yes")]))              # not a boolean
+        with self.assertRaises(h.Refused):
+            h.load_pins(self.write_pins([dict(good, home=True), dict(good, id="other", home=True)]))
+
+
+# ───────────────────────── a box behind adb, simulated ─────────────────────────
+
+MOVIE = "tv.h96.movielauncher"
+
+
+def fake_adb(state):
+    """An Adb whose box is `state`: packages {name: (versionCode, versionName)}, the HOME holders,
+    the deviceidle list and global settings. Every call is logged in state['log']."""
+    class FakeAdb(h.Adb):
+        def __init__(self, serial, adb="adb"):
+            self.serial, self.adb = serial, adb
+
+        def connect(self):
+            state["log"].append(("connect",))
+
+        def run(self, *args, timeout=600, check=True):
+            state["log"].append(args)
+            rc, out = box_answer(state, args)
+            if check and rc != 0:
+                raise h.NetError(out)
+            return rc, out
+    return FakeAdb
+
+
+def box_answer(state, args):
+    if args[0] == "install":
+        info = h.inspect_apk(args[-1])
+        state["packages"][info["package"]] = (info["version_code"], info["version_name"])
+        return 0, "Performing Streamed Install\nSuccess"
+    assert args[0] == "shell", args
+    cmd = args[1]
+    w = cmd.split()
+    if cmd == "getprop ro.product.cpu.abilist":
+        return 0, "arm64-v8a"
+    if cmd == "getprop ro.build.fingerprint":
+        return 0, "h96/h96proplus/h96proplus:15/AP4A/1:userdebug/test-keys"
+    if cmd == "uname -v":
+        return 0, "#112 SMP PREEMPT"
+    if w[:2] == ["dumpsys", "package"]:
+        p = state["packages"].get(w[2])
+        return 0, (f"Packages:\n  Package [{w[2]}] (5d1c2a3):\n    versionCode={p[0]} minSdk=26 targetSdk=35\n"
+                   f"    versionName={p[1]}\n" if p else "")
+    if w[:5] == ["cmd", "role", "get-role-holders", "--user", "0"] and w[5] == h.HOME_ROLE:
+        return 0, ";".join(state["home"])
+    if w[:5] == ["cmd", "role", "add-role-holder", "--user", "0"] and w[5] == h.HOME_ROLE:
+        if w[6] not in state["packages"]:
+            return 255, "java.lang.IllegalArgumentException: Unknown package: " + w[6]
+        if not state.get("role_ignores_changes"):
+            state["home"] = [w[6]]
+        return 0, ""
+    if w[:3] == ["cmd", "deviceidle", "whitelist"]:
+        if len(w) == 4:
+            (state["whitelist"].add if w[3][0] == "+" else state["whitelist"].discard)(w[3][1:])
+            return 0, "Added: " + w[3][1:]
+        return 0, "\n".join(f"user,{p},10123" for p in sorted(state["whitelist"]))
+    if w[:3] == ["settings", "put", "global"]:
+        state["settings"][w[3]] = w[4]
+        return 0, ""
+    if w[:3] == ["settings", "get", "global"]:
+        return 0, state["settings"].get(w[3], "null")
+    raise AssertionError("unexpected adb call: " + cmd)
+
+
+class TestBoxCommands(TmpDir):
+    def setUp(self):
+        super().setUp()
+        self.state = {"packages": {MOVIE: (1, "0.1")}, "home": [MOVIE], "whitelist": set(),
+                      "settings": {}, "log": []}
+        self.addCleanup(setattr, h, "Adb", h.Adb)
+        h.Adb = fake_adb(self.state)
+        self.apks = os.path.join(self.tmp, "apks")
+        os.makedirs(self.apks)
+        apps = [self.pinned("launcher", "org.example.launcher", 136, "1.1.2", home=True),
+                self.pinned("player", "org.example.player", 50, "5.0")]
+        self.pins = os.path.join(self.tmp, "pins.json")
+        manual = [{"id": "alfa", "name": "Alfa", "package": h.ALFA, "note": "by hand"}]
+        with open(self.pins, "w", encoding="utf-8") as f:
+            json.dump({"schema": 1, "apps": apps, "manual": manual}, f)
+
+    def pinned(self, app_id, pkg, vc, vn, **over):
+        cert = fake_cert(app_id)
+        path = make_apk(os.path.join(self.apks, f"{app_id}.apk"), axml(pkg, vc, vn), v1=cert,
+                        pairs=[(h.SIG_V2, scheme_value(cert))])
+        info = h.inspect_apk(path)
+        pin = {"id": app_id, "name": app_id, "package": pkg, "version_name": vn, "version_code": vc,
+               "abi": "arm64-v8a", "url": f"https://example.org/{app_id}.apk", "file": f"{app_id}.apk",
+               "size": info["size"], "sha256": info["sha256"], "signer_sha256": info["signer_sha256"],
+               "license": "MIT", "source": {}}
+        pin.update(over)
+        return pin
+
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = h.main(["--pins", self.pins, *argv])
+        return rc, out.getvalue() + err.getvalue()
+
+    def calls(self, word):
+        return [c for c in self.state["log"] if any(word in str(a) for a in c)]
+
+    def test_install_makes_the_pinned_launcher_home(self):
+        rc, out = self.main("install", "--serial", "box:5555", "--dir", self.apks)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.state["packages"]["org.example.launcher"], (136, "1.1.2"))
+        self.assertEqual(self.state["packages"]["org.example.player"], (50, "5.0"))
+        self.assertEqual(self.state["home"], ["org.example.launcher"])
+        self.assertIn(f"add-role-holder --user 0 {h.HOME_ROLE} {MOVIE}", out)       # the undo command
+        rc, out = self.main("install", "--serial", "box:5555", "--dir", self.apks)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("already the home screen", out)
+        self.assertEqual(len(self.calls("add-role-holder")), 1)
+
+    def test_keep_home_and_only_leave_the_home_screen_alone(self):
+        rc, out = self.main("install", "--serial", "box:5555", "--dir", self.apks, "--keep-home")
+        self.assertEqual((rc, self.state["home"]), (0, [MOVIE]), out)
+        rc, out = self.main("install", "--serial", "box:5555", "--dir", self.apks, "--only", "player")
+        self.assertEqual((rc, self.state["home"]), (0, [MOVIE]), out)
+        self.assertEqual(self.calls("add-role-holder"), [])
+
+    def test_home_change_is_verified(self):
+        self.state["role_ignores_changes"] = True
+        rc, out = self.main("install", "--serial", "box:5555", "--dir", self.apks)
+        self.assertEqual(rc, 5, out)
+        self.assertIn("after the change the home screen is " + MOVIE, out)
+
+    def test_tune_sets_the_exemption_and_turns_the_freezer_off(self):
+        rc, out = self.main("tune", "--serial", "box:5555")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("not installed", out)
+        self.assertEqual((self.state["whitelist"], self.state["settings"]), (set(), {}))
+        self.state["packages"][h.ALFA] = (20260809, "1.5.0")
+        rc, out = self.main("tune", "--serial", "box:5555", "--keep-freezer")
+        self.assertEqual((rc, self.state["whitelist"], self.state["settings"]), (0, {h.ALFA}, {}), out)
+        rc, out = self.main("tune", "--serial", "box:5555")
+        self.assertEqual((rc, self.state["settings"]), (0, {h.FREEZER: "disabled"}), out)
+        self.assertIn(f"settings delete global {h.FREEZER}", out)
+
+    def test_status_reads_and_changes_nothing(self):
+        self.state["packages"]["org.example.player"] = (49, "4.9")
+        self.state["packages"][h.ALFA] = (20260809, "1.5.0")
+        rc, out = self.main("status", "--serial", "box:5555")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("launcher        - (-): not installed", out)
+        self.assertIn("player          4.9 (49): older than the pin 5.0 (50)", out)
+        self.assertIn("alfa            1.5.0 (20260809), installed by hand", out)
+        self.assertIn(f"home screen     {MOVIE} (pinned launcher: org.example.launcher)", out)
+        self.assertIn("deviceidle exemption MISSING", out)
+        changing = ("install", "add-role-holder", "whitelist +", "settings put")
+        self.assertEqual([c for c in self.state["log"] if any(w in " ".join(c) for w in changing)], [])
 
 
 class TestSources(unittest.TestCase):
@@ -354,6 +511,7 @@ class TestCommittedPins(unittest.TestCase):
             self.assertIn(a["source"]["type"], ("github", "videolan", "fdroid"), a["id"])
             self.assertTrue(a["file"].endswith(".apk") and a["url"].endswith("/" + a["file"]), a["id"])
         self.assertNotIn("org.smarttube.stable", [a["package"] for a in pins["apps"]])
+        self.assertEqual([a["package"] for a in pins["apps"] if a.get("home")], ["com.klevico.monet"])
 
 
 if __name__ == "__main__":

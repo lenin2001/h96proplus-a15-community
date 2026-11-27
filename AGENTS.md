@@ -8,6 +8,8 @@ authorise changes to any maintainer's live device.
 Read README.md, STATUS.md, HISTORY.md, DEVELOPMENT.md and release-manifest.json,
 then AI-HANDBOOK.md: the known traps of this board, build host and tools, each
 with its cause and symptom (Russian, like the other developer documents).
+REFERENCE-UNIT.md lists what the maintainer's working unit actually carries and
+how a public installation differs from it.
 The patch order is defined only by kernel/patches/series.json and
 aosp-patches/series.json, never by file numbers. The board layout the installer
 accepts lives in installer/boards/; run `python3 -m unittest discover -s
