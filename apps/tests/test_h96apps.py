@@ -3,12 +3,14 @@
 
     python3 -m unittest discover -s apps/tests -v
 """
+import base64
 import contextlib
 import copy
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import struct
 import sys
@@ -305,6 +307,21 @@ class TestInspectAndPins(TmpDir):
             h.load_pins(self.write_pins([dict(good, home="yes")]))              # not a boolean
         with self.assertRaises(h.Refused):
             h.load_pins(self.write_pins([dict(good, home=True), dict(good, id="other", home=True)]))
+        h.load_pins(self.write_pins([dict(good, video_preset="1920,1080,30,avc")]))   # good is SmartTube Beta
+        for bad in (dict(good, video_preset="1080p"), dict(good, video_preset="1920,1080,30,h265"),
+                    dict(good, package="org.example.player", video_preset="1920,1080,30,avc")):
+            with self.assertRaises(h.Refused):
+                h.load_pins(self.write_pins([bad]))
+
+    def test_smarttube_stored_format(self):
+        # what ExoFormatItem.fromVideoSpec("1920,1080,30,avc", true).toString() gives in 32.85
+        self.assertEqual(h.st_stored("1920,1080,30,avc"), "0,0,null,avc,1920,1080,30.0,null,true,-1,false")
+        self.assertEqual(h.st_describe(h.st_stored("3840,2160,60,vp9")), "2160p 60fps vp9")
+        self.assertEqual(h.st_describe("0,0,null,vp9,3840,2160,60.0,null,false,-1,false"),
+                         "automatic (no preset chosen)")
+        new, cur, verdict = h.st_change("0%OB%3%OB%null", "1920,1080,30,avc")      # short file: defaults filled in
+        self.assertEqual((new.split("%OB%")[:3], new.split("%OB%")[4:7], verdict),
+                         (["0", "3", "null"], ["false", "true", "true"], "set"))
 
 
 # ───────────────────────── a box behind adb, simulated ─────────────────────────
@@ -331,14 +348,63 @@ def fake_adb(state):
     return FakeAdb
 
 
+ST_LABEL = "u:object_r:app_data_file:s0:c123,c256,c512,c768"
+
+
+def root_answer(state, inner):
+    """The few root commands h96apps sends, run against state['files'] {path: bytes}."""
+    files = state.setdefault("files", {})
+    m = re.match(r"^if \[ -f (\S+) \]; then base64 \1; else echo H96-NO-FILE; fi$", inner)
+    if m:
+        data = files.get(m.group(1))
+        if data is None:
+            return 0, "H96-NO-FILE"
+        b = base64.b64encode(data).decode()
+        return 0, "\n".join(b[i:i + 76] for i in range(0, len(b), 76))     # toybox wraps at 76
+    m = re.match(r"^stat -c %u:%g (/data/data/\S+)$", inner)
+    if m:
+        return 0, "10123:10123"
+    m = re.match(r"^ls -Zd (/data/data/\S+)$", inner)
+    if m:
+        return 0, f"{ST_LABEL} {m.group(1)}"
+    if inner.startswith("set -e; "):
+        m = re.search(r"cat (/data/local/tmp/\S+) > (\S+)\.h96new", inner)
+        path = m.group(2)
+        for need in (f"chown 10123:10123 {path}.h96new", f"chmod 600 {path}.h96new",
+                     f"chcon {ST_LABEL} {path}.h96new", f"mv {path}.h96new {path}"):
+            assert need in inner, (need, inner)
+        state.setdefault("made_dirs", []).extend(re.findall(r"mkdir (\S+);", inner))
+        files[path] = state["tmp"][m.group(1)]
+        return 0, ""
+    raise AssertionError("unexpected root command: " + inner)
+
+
 def box_answer(state, args):
     if args[0] == "install":
         info = h.inspect_apk(args[-1])
         state["packages"][info["package"]] = (info["version_code"], info["version_name"])
         return 0, "Performing Streamed Install\nSuccess"
+    if args[0] == "push":
+        assert args[2].startswith("/data/local/tmp/"), args
+        with open(args[1], "rb") as f:
+            state.setdefault("tmp", {})[args[2]] = f.read()
+        return 0, f"{args[1]}: 1 file pushed"
     assert args[0] == "shell", args
     cmd = args[1]
     w = cmd.split()
+    if w[:2] == ["rm", "-f"] and w[2].startswith("/data/local/tmp/"):
+        state.get("tmp", {}).pop(w[2], None)
+        return 0, ""
+    if cmd.startswith("su 0 "):
+        if not state.get("root", True):
+            return 127, "/system/bin/sh: su: inaccessible or not found"
+        if cmd == "su 0 id -u":
+            return 0, "0"
+        assert cmd.startswith("su 0 sh -c '") and cmd.endswith("'"), cmd
+        return root_answer(state, cmd[len("su 0 sh -c '"):-1])
+    if w[:2] == ["am", "force-stop"]:
+        state.setdefault("stopped", []).append((w[2], dict(state.get("files", {}))))
+        return 0, ""
     if cmd == "getprop ro.product.cpu.abilist":
         return 0, "arm64-v8a"
     if cmd == "getprop ro.build.fingerprint":
@@ -380,7 +446,8 @@ class TestBoxCommands(TmpDir):
         self.apks = os.path.join(self.tmp, "apks")
         os.makedirs(self.apks)
         apps = [self.pinned("launcher", "org.example.launcher", 136, "1.1.2", home=True),
-                self.pinned("player", "org.example.player", 50, "5.0")]
+                self.pinned("player", "org.example.player", 50, "5.0"),
+                self.pinned("smarttube", h.SMARTTUBE, 2475, "32.85", video_preset="1920,1080,30,avc")]
         self.pins = os.path.join(self.tmp, "pins.json")
         manual = [{"id": "alfa", "name": "Alfa", "package": h.ALFA, "note": "by hand"}]
         with open(self.pins, "w", encoding="utf-8") as f:
@@ -454,8 +521,75 @@ class TestBoxCommands(TmpDir):
         self.assertIn("alfa            1.5.0 (20260809), installed by hand", out)
         self.assertIn(f"home screen     {MOVIE} (pinned launcher: org.example.launcher)", out)
         self.assertIn("deviceidle exemption MISSING", out)
-        changing = ("install", "add-role-holder", "whitelist +", "settings put")
+        changing = ("install", "add-role-holder", "whitelist +", "settings put", "force-stop", "set -e")
         self.assertEqual([c for c in self.state["log"] if any(w in " ".join(c) for w in changing)], [])
+
+    # SmartTube's video preset: the player file and how SmartTube 32.85 writes it
+    ST_FILE = f"/data/data/{h.SMARTTUBE}/files/app_prefs/video_player_data"
+    ST_PREFS = f"/data/data/{h.SMARTTUBE}/shared_prefs/{h.SMARTTUBE}_preferences.xml"
+    AVC = "0,0,null,avc,1920,1080,30.0,null,true,-1,false"
+
+    def written(self, field9):
+        """A player file as persistStateInt writes it: 63 fields, the video format at 9."""
+        f = ["0", "3", "null", "1", "false", "true", "true", "0", "null", field9] + [f"v{i}" for i in range(10, 63)]
+        return "%OB%".join(f).encode()
+
+    def test_install_gives_smarttube_the_pinned_preset_on_a_fresh_install(self):
+        rc, out = self.main("install", "--serial", "box:5555", "--dir", self.apks)
+        self.assertEqual(rc, 0, out)
+        fresh = "%OB%".join(["null"] * 4 + ["false", "true", "true", "null", "null", self.AVC]).encode()
+        self.assertEqual(self.state["files"][self.ST_FILE], fresh)
+        self.assertEqual(self.state["stopped"], [(h.SMARTTUBE, {})])          # stopped before the write
+        self.assertEqual(self.state["made_dirs"], [f"/data/data/{h.SMARTTUBE}/files",
+                                                   f"/data/data/{h.SMARTTUBE}/files/app_prefs"])
+        self.assertIn("video preset 1080p 30fps avc (was: automatic", out)
+        self.assertEqual(self.state["tmp"], {})                               # the upload is removed again
+        rc, out = self.main("install", "--serial", "box:5555", "--dir", self.apks)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("video preset already 1080p 30fps avc", out)
+        self.assertEqual(len(self.state["stopped"]), 1)
+
+    def test_preset_changes_only_the_format_and_keeps_the_users_own_choice(self):
+        self.state["files"] = {self.ST_FILE: self.written("0,0,null,vp9,3840,2160,60.0,null,false,-1,false")}
+        rc, out = self.main("install", "--serial", "box:5555", "--dir", self.apks)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.state["files"][self.ST_FILE], self.written(self.AVC))
+        own = self.written("0,0,null,vp9,1920,1080,60.0,null,true,-1,false")
+        self.state["files"][self.ST_FILE] = own
+        rc, out = self.main("install", "--serial", "box:5555", "--dir", self.apks)
+        self.assertEqual((rc, self.state["files"][self.ST_FILE]), (0, own), out)
+        self.assertIn("your own video preset 1080p 60fps vp9 is kept", out)
+
+    def test_preset_left_alone_when_kept_without_root_or_with_profiles(self):
+        rc, out = self.main("install", "--serial", "box:5555", "--dir", self.apks, "--keep-video-preset")
+        self.assertEqual((rc, self.calls("su 0")), (0, []), out)
+        self.state["root"] = False
+        rc, out = self.main("install", "--serial", "box:5555", "--dir", self.apks)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("no root shell", out)
+        self.state["root"] = True
+        self.state["files"] = {self.ST_PREFS: b'<map><boolean name="multi_profiles" value="true" /></map>'}
+        rc, out = self.main("install", "--serial", "box:5555", "--dir", self.apks)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("per-account profiles", out)
+        self.assertNotIn(self.ST_FILE, self.state["files"])
+        self.assertEqual(self.calls("set -e"), [])
+
+    def test_unknown_player_file_layout_is_refused(self):
+        odd = "%OB%".join(list("abcdefghi") + ["something else"]).encode()
+        self.state["files"] = {self.ST_FILE: odd}
+        rc, out = self.main("install", "--serial", "box:5555", "--dir", self.apks)
+        self.assertEqual((rc, self.state["files"][self.ST_FILE]), (3, odd), out)
+
+    def test_status_shows_the_video_preset_read_only(self):
+        self.state["packages"][h.SMARTTUBE] = (2475, "32.85")
+        rc, out = self.main("status", "--serial", "box:5555")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("smarttube video automatic (no preset chosen) (pinned preset: 1080p 30fps avc)", out)
+        self.state["files"] = {self.ST_FILE: self.written(self.AVC)}
+        rc, out = self.main("status", "--serial", "box:5555")
+        self.assertIn("smarttube video 1080p 30fps avc (the pinned preset)", out)
+        self.assertEqual(self.calls("force-stop") + self.calls("set -e"), [])
 
 
 class TestSources(unittest.TestCase):
@@ -512,6 +646,9 @@ class TestCommittedPins(unittest.TestCase):
             self.assertTrue(a["file"].endswith(".apk") and a["url"].endswith("/" + a["file"]), a["id"])
         self.assertNotIn("org.smarttube.stable", [a["package"] for a in pins["apps"]])
         self.assertEqual([a["package"] for a in pins["apps"] if a.get("home")], ["com.klevico.monet"])
+        # the maintainer's choice in SmartTube: 1080p 30fps avc
+        self.assertEqual([(a["package"], a["video_preset"]) for a in pins["apps"] if a.get("video_preset")],
+                         [(h.SMARTTUBE, "1920,1080,30,avc")])
 
 
 if __name__ == "__main__":

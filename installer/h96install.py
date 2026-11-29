@@ -8,7 +8,8 @@ hashes, mounts, backups or the session journal are not exactly as expected.
 
   discover       read-only report: eMMC identity, partition table, DTB records, mounts
   profile-init   create YOUR local profile (CID, size, layout) after you confirm the CID
-  plan           offline: exact write plan from profile + release manifest, plan SHA-256
+  plan           offline: exact write plan from profile + release manifest, plan SHA-256;
+                 it ends with the two U-Boot variables the eMMC boot needs (--keep-env: not)
   backup         copy every range the plan will modify to the host (verified both sides)
   install        execute a reviewed plan (needs --plan-sha256 and a verified backup)
   verify         read-back check of a plan's ranges
@@ -32,11 +33,13 @@ import shutil
 import socket
 import struct
 import sys
+import tempfile
 import threading
 import time
+import zlib
 
 MIB = 1024 * 1024
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 FDT_MAGIC = b"\xd0\x0d\xfe\xed"
 SPARSE_MAGIC = b"\x3a\xff\x26\xed"      # Android sparse container (img2simg output): never a raw partition
@@ -546,6 +549,121 @@ def inspect_record(remote, dev, off, size, footer):
             "footer_checksum": hex(chk)}
 
 
+# ───────────────────────────── U-Boot environment ─────────────────────────────
+#
+# The stock loader keeps ONE copy of its environment at the start of the "env" partition:
+# CRC32 (little endian) of the following size-4 bytes, then NUL-terminated "name=value"
+# records, an empty record and zero padding. Only the variables the board names under "set"
+# change; every other byte stays, a record that does not rebuild byte for byte is refused,
+# and the whole record is in the backup before anything is written.
+
+ENV_NAME = re.compile(rb"^[A-Za-z0-9_.:-]+$")
+
+
+def env_record(board, disk_bytes):
+    """(offset, size) of the loader environment record, or None if the board declares none."""
+    e = board.get("env")
+    if not e:
+        return None
+    poff, psize = part_of(board, e["partition"], disk_bytes)
+    rel, size = e["offset_in_partition"], e["size"]
+    check_int(rel, size)
+    if rel % 512 or size % 512 or not 4096 <= size <= 64 * 1024 or rel + size > psize:
+        raise Refused("the board's env record does not fit its partition")
+    return poff + rel, size
+
+
+def parse_env(raw):
+    """[(name, value), ...] as bytes in stored order; Refused unless CRC and layout verify."""
+    if len(raw) < 8:
+        raise Refused("U-Boot environment too short")
+    body = raw[4:]
+    if zlib.crc32(body) & 0xffffffff != struct.unpack_from("<I", raw, 0)[0]:
+        raise Refused("the U-Boot environment fails its CRC32 check, so the loader runs on its built-in "
+                      "defaults; this tool writes no environment it cannot read")
+    end = body.find(b"\0\0")
+    if end <= 0:
+        raise Refused("the U-Boot environment holds no variables")
+    if any(body[end + 2:]):
+        raise Refused("bytes after the end of the U-Boot environment are not zero - unknown layout")
+    pairs, seen = [], set()
+    for rec in body[:end].split(b"\0"):
+        name, eq, value = rec.partition(b"=")
+        if not eq or not ENV_NAME.match(name) or name in seen:
+            raise Refused("the U-Boot environment holds a record this tool does not understand")
+        seen.add(name)
+        pairs.append((name, value))
+    return pairs
+
+
+def build_env(pairs, size):
+    data = b"".join(n + b"=" + v + b"\0" for n, v in pairs) + b"\0"
+    if len(data) > size - 4:
+        raise Refused("the changed U-Boot environment would not fit its record")
+    data = data.ljust(size - 4, b"\0")
+    return struct.pack("<I", zlib.crc32(data) & 0xffffffff) + data
+
+
+def env_values(raw):
+    return {n.decode("latin-1"): v.decode("latin-1") for n, v in parse_env(raw)}
+
+
+def env_change(board, raw):
+    """Check the current environment against the board; return (new record, changes).
+
+    `changes` maps every variable that differs to (old value or None, new value). The record
+    must rebuild to exactly `raw`, each variable under "expect" must hold one of the listed
+    values and each one under "contains" the listed text: the new values rely on them.
+    """
+    e = board["env"]
+    pairs = parse_env(raw)
+    if build_env(pairs, len(raw)) != raw:
+        raise Refused("the U-Boot environment does not rebuild byte for byte - unknown layout")
+    cur = {n.decode("latin-1"): v.decode("latin-1") for n, v in pairs}
+    for name, allowed in e.get("expect", {}).items():
+        if cur.get(name) not in allowed:
+            raise Refused(f"U-Boot variable {name} is {cur.get(name)!r}; this tool knows only "
+                          f"{' or '.join(repr(a) for a in allowed)}. Leave the environment to the manual "
+                          f"way (INSTALL.md, section 10) and plan with --keep-env")
+    for name, part in e.get("contains", {}).items():
+        if part not in cur.get(name, ""):
+            raise Refused(f"U-Boot variable {name} does not contain {part!r}. Leave the environment to the "
+                          f"manual way (INSTALL.md, section 10) and plan with --keep-env")
+    want, changes, out = e["set"], {}, []
+    for n, v in pairs:
+        name = n.decode("latin-1")
+        if name in want:
+            new = want[name].encode("ascii")
+            if new != v:
+                changes[name] = (cur[name], want[name])
+            v = new
+        out.append((n, v))
+    for name, value in want.items():
+        if name not in cur:
+            out.append((name.encode("ascii"), value.encode("ascii")))
+            changes[name] = (None, value)
+    return build_env(out, len(raw)), changes
+
+
+def env_summary(board, raw):
+    """What discover reports: a few variables, never the whole record (it holds the MAC address)."""
+    try:
+        cur = env_values(raw)
+    except Refused as err:
+        return {"crc_ok": False, "state": f"not changeable by this tool: {err}"}
+    rff = cur.get("recovery_from_flash")
+    out = {"crc_ok": True, "variables": len(cur), "bootcmd": cur.get("bootcmd"),
+           "upgrade_step": cur.get("upgrade_step"),
+           "recovery_from_flash": ("bypassed" if rff == board["env"]["set"].get("recovery_from_flash")
+                                   else "absent" if rff is None else "stock (starts the recovery partition)")}
+    try:
+        _, changes = env_change(board, raw)
+        out["state"] = "already set" if not changes else "install will set " + ", ".join(sorted(changes))
+    except Refused as err:
+        out["state"] = f"not changeable by this tool: {err}"
+    return out
+
+
 def discover(remote):
     st = remote.status()
     if "RESCUE-" not in st:
@@ -568,6 +686,9 @@ def discover(remote):
             report["mpt"] = mpt
             report["dtb_records"] = [inspect_record(remote, dev, o, s, b["dtb"]["footer_bytes"])
                                      for o, s in dtb_records(b, emmc["bytes"])]
+            if b.get("env"):
+                eo, es = env_record(b, emmc["bytes"])
+                report["env"] = env_summary(b, remote.read_bytes(dev, eo, es))
     report["mounted_from_emmc"] = remote.mounted_from(emmc["device"])
     report["tmp_free_bytes"] = remote.tmp_free()
     report["sd_card"] = remote.sd_state()
@@ -656,7 +777,7 @@ def check_image_format(board, target, name, path):
 
 
 def make_plan(board, profile, manifest, artifacts_dir, first_install=False, wipe_data=False,
-              chunk=256 * MIB):
+              chunk=256 * MIB, env=True):
     if profile.get("board") != board["id"]:
         raise Refused("profile was made for another board")
     if board["id"] not in (manifest.get("supported_boards") or []):
@@ -711,6 +832,13 @@ def make_plan(board, profile, manifest, artifacts_dir, first_install=False, wipe
         n = board["data"]["wipe_bytes"]
         steps.append({"op": "wipe", "target": "data", "offset": poff, "size": n, "range": [poff, poff + n],
                       "sha256": hashlib.sha256(b"\0" * n).hexdigest()})
+    env_rec = env_record(board, disk)
+    if env and env_rec:
+        # last: until every image is written and verified, the loader keeps its own environment.
+        # The new bytes depend on the unit's current record, so they come from the backup at install.
+        eoff, esize = env_rec
+        steps.append({"op": "env", "target": "env", "offset": eoff, "size": esize, "range": [eoff, eoff + esize],
+                      "set": dict(board["env"]["set"])})
     # forbidden ranges and overlaps
     forbidden = [part_of(board, n, disk) for n in board["never_write"]]
     forbidden.append((board["mpt"]["offset"], 4096))
@@ -723,6 +851,11 @@ def make_plan(board, profile, manifest, artifacts_dir, first_install=False, wipe
         lo, hi = s["range"]
         if hi > disk:
             raise Refused("write past the end of the eMMC")
+        if s["op"] == "env":
+            # the env partition stays protected; the env step may cover exactly the board's record
+            if (lo, hi - lo) != env_rec:
+                raise Refused("env step outside the board's environment record")
+            continue
         for fo, fs in forbidden:
             if lo < fo + fs and hi > fo:
                 raise Refused(f"step {s['target']} touches a protected range at {fo}")
@@ -738,6 +871,8 @@ def make_plan(board, profile, manifest, artifacts_dir, first_install=False, wipe
         elif s["op"] == "dtb":
             backup.append({"name": f"dtb-record-{s['record'][0]}.bin", "offset": s["record"][0],
                            "size": s["record"][1] - s["record"][0]})
+        elif s["op"] == "env":
+            backup.append({"name": "env.bin", "offset": s["offset"], "size": s["size"]})
         else:
             backup.append({"name": f"{s['target']}-head.bin", "offset": s["offset"], "size": s["size"]})
     plan = {"schema": 1, "tool": VERSION, "board": board["id"], "emmc_cid": profile["emmc"]["cid"],
@@ -807,9 +942,14 @@ def describe_plan(plan, sha):
             what = f"write {s['file']}"
         elif s["op"] == "dtb":
             what = f"write DTB payload {s['file']} (record footer kept)"
+        elif s["op"] == "env":
+            what = "U-Boot env: set " + ", ".join(s["set"])
         else:
             what = "ZERO (erases your data partition head)"
         lines.append(f"  {s['target']:<7} {what:<52} bytes {lo}..{hi} ({(hi - lo) / MIB:.2f} MiB)")
+    if any(s["op"] == "env" for s in plan["steps"]):
+        lines.append("  (env: install builds the new record from YOUR unit's backed-up one; only these "
+                     "variables change, every other byte stays)")
     lines.append("backup required first:")
     for b in plan["backup"]:
         lines.append(f"  {b['name']:<28} offset {b['offset']} size {b['size']}")
@@ -995,6 +1135,17 @@ def do_install(remote, profile_path, profile, board, plan, plan_sha, artifacts_d
             p = os.path.join(artifacts_dir, s["file"])
             if not os.path.isfile(p) or os.path.getsize(p) != s["size"] or sha256_file(p) != s["sha256"]:
                 raise Refused(f"artifact {s['file']} changed since the plan was made")
+    env = None
+    env_step = next((s for s in plan["steps"] if s["op"] == "env"), None)
+    if env_step:
+        # all env checks before the first byte of any step is written
+        if (not board.get("env") or env_step["set"] != board["env"]["set"]
+                or env_record(board, profile["emmc"]["bytes"]) != (env_step["offset"], env_step["size"])):
+            raise Refused("the plan's env step does not match the board description")
+        with open(os.path.join(backup_dir, "env.bin"), "rb") as f:
+            old = f.read()
+        new, changes = env_change(board, old)
+        env = {"old": sha256_bytes(old), "new": new, "sha256": sha256_bytes(new), "changes": changes}
     emmc, dev = require_profile_device(remote, profile, board)
     for s in plan["steps"]:
         if s["op"] == "dtb":
@@ -1002,6 +1153,13 @@ def do_install(remote, profile_path, profile, board, plan, plan_sha, artifacts_d
             kind = inspect_record(remote, dev, r0, r1 - r0, board["dtb"]["footer_bytes"])["payload"]
             if kind not in ("fdt", "aml_multi_dtb", "zeros"):
                 raise Refused(f"DTB record at {r0} holds unexpected content ({kind}) - not writing there")
+    if env:
+        # a resumed session may find the record half-written by its own interrupted step
+        k = plan["steps"].index(env_step)
+        torn = bool(resume and j and j["steps"][k]["state"] == "writing")
+        cur = remote.range_sha256(dev, env_step["offset"], env_step["size"])
+        if cur not in (env["old"], env["sha256"]) and not torn:
+            raise Refused("the U-Boot environment changed since the backup was taken - take a new backup")
     need = max([s.get("chunk", MIB) for s in plan["steps"] if s["op"] == "write"] + [MIB])
     if remote.tmp_free() < need + 16 * MIB:
         raise Refused("not enough free space in the rescue tmpfs for one chunk")
@@ -1014,9 +1172,10 @@ def do_install(remote, profile_path, profile, board, plan, plan_sha, artifacts_d
     try:
         for i, s in enumerate(plan["steps"]):
             js = j["steps"][i]
+            want = env["sha256"] if s["op"] == "env" else s["sha256"]
             if js["state"] == "verified":
                 lo, hi = s["range"]
-                if remote.range_sha256(dev, lo, hi - lo) == s["sha256"]:
+                if remote.range_sha256(dev, lo, hi - lo) == want:
                     log(f"[{i + 1}] {s['target']}: already verified, skipping")
                     continue
                 js["state"] = "pending"
@@ -1025,6 +1184,11 @@ def do_install(remote, profile_path, profile, board, plan, plan_sha, artifacts_d
                 rc, _ = remote.zero(dev, s["offset"], s["size"])
                 if rc != 0:
                     raise VerifyFailed(f"zeroing failed rc={rc}")
+            elif s["op"] == "env":
+                torn = js["state"] == "writing"
+                js["state"] = "writing"
+                write_journal(profile_path, j)
+                write_env(remote, dev, srv, s, env, log, torn)
             else:
                 chunk = s.get("chunk", s["size"]) if s["op"] == "write" else s["size"]
 
@@ -1036,8 +1200,8 @@ def do_install(remote, profile_path, profile, board, plan, plan_sha, artifacts_d
                                 s["size"], chunk, s["target"], progress)
             lo, hi = s["range"]
             got = remote.range_sha256(dev, lo, hi - lo)
-            if got != s["sha256"]:
-                raise VerifyFailed(f"read-back of {s['target']} at {lo}: {got} != {s['sha256']}")
+            if got != want:
+                raise VerifyFailed(f"read-back of {s['target']} at {lo}: {got} != {want}")
             if s["op"] == "dtb":
                 # whole record = new payload + the backed-up remainder (footer included), byte for byte;
                 # read from the aligned record start (the payload end is not sector-aligned)
@@ -1060,6 +1224,29 @@ def do_install(remote, profile_path, profile, board, plan, plan_sha, artifacts_d
     finally:
         srv.close()
     return j
+
+
+def write_env(remote, dev, srv, s, env, log, torn=False):
+    """Put the new environment record in place, unless the unit already holds exactly it.
+    `torn`: this plan's own env write was interrupted, so the record may hold anything."""
+    cur = remote.range_sha256(dev, s["offset"], s["size"])
+    if cur == env["sha256"]:
+        log("    the U-Boot environment already holds these values; nothing written")
+        return
+    if cur != env["old"] and not torn:
+        raise Refused("the U-Boot environment changed since the backup was taken - take a new backup")
+    if cur != env["old"]:
+        log("    the interrupted env write is done again from the backup")
+    for name, (old, new) in env["changes"].items():
+        shown = "(absent)" if old is None else repr(old if len(old) <= 60 else old[:57] + "...")
+        log(f"    {name}: {shown} -> {new!r}")
+    fd, tmp = tempfile.mkstemp(prefix="h96-env-", suffix=".bin")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(env["new"])
+        stage_and_write(remote, dev, srv, tmp, s["offset"], s["size"], s["size"], "env")
+    finally:
+        os.remove(tmp)
 
 
 def stage_and_write(remote, dev, srv, path, offset, size, chunk, tag, progress=lambda pos: None):
@@ -1095,15 +1282,17 @@ def restore_steps(board, profile, backup_dir):
     forbidden = [part_of(board, n, disk) for n in board["never_write"]] + [(board["mpt"]["offset"], 4096)]
     roff, rsize = part_of(board, board["dtb"]["partition"], disk)
     records = set(dtb_records(board, disk))
+    env_rec = env_record(board, disk)
     steps = []
     for e in m.get("files", []):
         name, off, size, sha = e["name"], e["offset"], e["size"], e["sha256"]
         check_int(off, size)
         if not SAFE_NAME.match(name) or off + size > disk or size <= 0:
             raise Refused(f"backup entry {name!r} is malformed")
-        for fo, fs in forbidden:
-            if off < fo + fs and off + size > fo:
-                raise Refused(f"backup entry {name} covers a protected range")
+        if (off, size) != env_rec:          # the env record goes back only as the whole record
+            for fo, fs in forbidden:
+                if off < fo + fs and off + size > fo:
+                    raise Refused(f"backup entry {name} covers a protected range")
         if off < roff + rsize and off + size > roff and (off, size) not in records:
             raise Refused(f"backup entry {name} is inside {board['dtb']['partition']} but not a DTB record")
         path = os.path.join(backup_dir, name)
@@ -1139,6 +1328,15 @@ def do_verify(remote, profile, board, plan):
     bad = []
     for s in plan["steps"]:
         lo, hi = s["range"]
+        if s["op"] == "env":
+            # the record's other bytes are the unit's own: check the CRC and the planned values
+            try:
+                cur = env_values(remote.read_bytes(dev, lo, hi - lo))
+            except Refused:
+                cur = {}
+            if any(cur.get(k) != v for k, v in s["set"].items()):
+                bad.append("env")
+            continue
         if remote.range_sha256(dev, lo, hi - lo) != s["sha256"]:
             bad.append(s["target"])
     if bad:
@@ -1183,6 +1381,8 @@ def main(argv=None):
     p.add_argument("--artifacts", required=True)
     p.add_argument("--first-install", action="store_true")
     p.add_argument("--wipe-data", action="store_true")
+    p.add_argument("--keep-env", action="store_true",
+                   help="leave the U-Boot environment as it is (you set it by hand, or keep the stock loader's)")
     p.add_argument("--chunk-mib", type=int, default=256)
     p.add_argument("--out", required=True)
     p = sub.add_parser("backup")
@@ -1242,7 +1442,7 @@ def main(argv=None):
             profile = load_json(a.profile, "profile")
             board = board_by_id(profile.get("board"))
             plan, sha = make_plan(board, profile, load_json(a.manifest, "release manifest"), a.artifacts,
-                                  a.first_install, a.wipe_data, a.chunk_mib * MIB)
+                                  a.first_install, a.wipe_data, a.chunk_mib * MIB, env=not a.keep_env)
             if os.path.exists(a.out):
                 raise Refused(f"{a.out} exists - choose a new file")
             text = describe_plan(plan, sha)          # before writing: no plan file without its summary
@@ -1265,6 +1465,12 @@ def main(argv=None):
                         print(f"    {d}")
                 for r in rep.get("dtb_records", []):
                     print(f"DTB record @{r['offset']}: payload {r['payload']}, footer magic {r['footer_magic']}")
+                env = rep.get("env")
+                if env and env["crc_ok"]:
+                    print(f"U-Boot env: CRC ok, {env['variables']} variables; bootcmd={env['bootcmd']!r}, "
+                          f"upgrade_step={env['upgrade_step']}, recovery_from_flash {env['recovery_from_flash']}")
+                if env:
+                    print(f"U-Boot env: {env['state']}")
                 print(f"mounted from eMMC: {rep['mounted_from_emmc'] or 'nothing'}; "
                       f"rescue tmpfs free {rep['tmp_free_bytes'] // MIB} MiB; SD card {rep['sd_card']}")
             return 0 if any(b["matches"] for b in rep["boards"]) else 3

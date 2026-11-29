@@ -48,6 +48,21 @@
     "method": "payload-only",
     "note": "The loader keeps two 256 KiB DTB records with a 16-byte magic/version/timestamp/checksum footer. The tested method writes the plain FDT at the start of BOTH records and leaves the rest of each record, including the footer, untouched. Both full records are backed up first."
   },
+  "env": {
+    "partition": "env",
+    "offset_in_partition": 0,
+    "size": 65536,
+    "set": {
+      "bootcmd": "setenv bootargs; run storeboot",
+      "recovery_from_flash": "echo h96_stock_recovery_bypassed"
+    },
+    "expect": {
+      "bootcmd": ["run storeboot", "setenv bootargs; run storeboot"],
+      "boot_part": ["boot"]
+    },
+    "contains": {"storeboot": "imgread kernel ${boot_part}"},
+    "note": "The stock loader keeps one copy of its environment at the start of 'env': CRC32 (little endian) of the following 65532 bytes, then NUL-terminated name=value records, an empty record and zero padding (checked on the tested unit 2026-09-11). The two values are the ones the maintainer saved with saveenv on 2026-09-12 and boots with since: bootcmd drops the stock kernel arguments (storeargs) so that boot.img's own command line is used; recovery_from_flash stops the loader from starting the stock recovery with our DTB (with upgrade_step=3 it runs on every start). Only these two variables change, the whole 64 KiB record is backed up first, and nothing is written unless the record rebuilds byte for byte."
+  },
   "never_write": ["bootloader", "env", "logo", "recovery", "rsv", "tee", "crypt", "misc"],
   "kernel_cmdline_partitions": "blkdevparts=mmcblk1:512M@108M(vendor),2G@876M(system),-@2932M(data)"
 }

@@ -8,6 +8,7 @@ small shims. Run on Linux or WSL:
     python3 -m unittest discover -s installer/tests -v
 """
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -44,6 +46,36 @@ REAL_TABLE = [("bootloader", 0, 4194304, 0), ("reserved", 37748736, 67108864, 0)
               ("data", 3074424832, 12559843328, 4)]
 REAL_DISK = 15634268160
 REAL_CHECKSUM = 98639767
+REAL_BOARD = os.path.join(os.path.dirname(HERE), "boards", "h96proplus-czs32v3.json")
+ENV_SIZE = 64 * 1024
+
+# The stock variables the env step relies on, as on the tested unit (shortened; the MAC is a
+# locally administered placeholder). Sorted by name, as the loader's saveenv writes them.
+STOCK_ENV = [
+    ("boot_part", "boot"),
+    ("bootcmd", "run storeboot"),
+    ("bootdelay", "1"),
+    ("ethaddr", "02:00:00:00:00:01"),
+    ("preboot", "run bcb_cmd; run factory_reset_poweroff_protect;run upgrade_check;run init_display;"),
+    ("recovery_from_flash", "setenv bootargs ${bootargs} aml_dt=${aml_dt} recovery_part={recovery_part} "
+                            "recovery_offset={recovery_offset};if imgread kernel ${recovery_part} ${loadaddr} "
+                            "${recovery_offset}; then wipeisb; bootm ${loadaddr}; fi;"),
+    ("storeboot", "if imgread kernel ${boot_part} ${loadaddr}; then bootm ${loadaddr}; fi;run update;"),
+    ("upgrade_step", "3"),
+]
+SET = {"bootcmd": "setenv bootargs; run storeboot", "recovery_from_flash": "echo h96_stock_recovery_bypassed"}
+
+
+def env_blob(pairs, size=ENV_SIZE):
+    """A U-Boot environment record written independently of the installer's own code."""
+    data = b"".join(f"{k}={v}".encode() + b"\0" for k, v in pairs) + b"\0"
+    data = data.ljust(size - 4, b"\0")
+    return struct.pack("<I", zlib.crc32(data) & 0xffffffff) + data
+
+
+def env_dict(raw):
+    end = raw[4:].find(b"\0\0")
+    return [tuple(r.decode().split("=", 1)) for r in raw[4:4 + end].split(b"\0")]
 
 
 def boot_image(n):
@@ -82,6 +114,7 @@ def scaled_board():
             "dtb": {"partition": "reserved", "footer_bytes": 16, "method": "payload-only",
                     "records": [{"offset_in_partition": 4 * MIB, "size": 256 * 1024},
                                 {"offset_in_partition": 4 * MIB + 256 * 1024, "size": 256 * 1024}]},
+            "env": copy.deepcopy(h.load_board(REAL_BOARD)["env"]),
             "never_write": ["bootloader", "env", "logo", "recovery", "rsv", "tee", "crypt", "misc"]}
 
 
@@ -194,6 +227,9 @@ class FakeBox:
             for rec_off in self.records:
                 f.seek(rec_off)
                 f.write(dtb_record(b"AML_" + os.urandom(30000)))
+            self.env_off = [o for n, o, s, m in table if n == "env"][0]
+            f.seek(self.env_off)
+            f.write(env_blob(STOCK_ENV))
         self.paths = {"sysblock": os.path.join(r, "sys/block"), "sysdev": os.path.join(r, "sys/dev/block"),
                       "mountinfo": os.path.join(r, "mountinfo"), "devdir": os.path.join(r, "dev"),
                       "tmp": os.path.join(r, "tmp"), "sd": os.path.join(r, "sd"),
@@ -222,16 +258,26 @@ class FakeBox:
             f.seek(off)
             return f.read(n)
 
+    def write(self, off, data):
+        with open(self.disk, "r+b") as f:
+            f.seek(off)
+            f.write(data)
+
+    def env(self):
+        return self.read(self.env_off, ENV_SIZE)
+
     def cleanup(self):
         shutil.rmtree(self.root, ignore_errors=True)
 
 
 def protected_digest(box, board, disk_bytes):
     """Hash of everything the installer must never touch (bootloader..misc, MPT, reserved
-    outside the DTB payload areas)."""
+    outside the DTB payload areas, the env partition after its 64 KiB environment record)."""
     hs = hashlib.sha256()
     for name in board["never_write"]:
         off, size = h.part_of(board, name, disk_bytes)
+        if name == "env":
+            off, size = off + ENV_SIZE, size - ENV_SIZE
         hs.update(box.read(off, min(size, 8 * MIB)))
     roff, rsize = h.part_of(board, "reserved", disk_bytes)
     hs.update(box.read(roff, 4 * MIB))                       # MPT and keys area before the records
@@ -281,10 +327,10 @@ class Base(unittest.TestCase):
             json.dump(p, f)
         return p
 
-    def planned(self, wipe=True, chunk=2 * MIB):
+    def planned(self, wipe=True, chunk=2 * MIB, env=True):
         prof = self.profile()
         plan, sha = h.make_plan(self.board, prof, self.manifest(self.standard()), self.art,
-                                first_install=True, wipe_data=wipe, chunk=chunk)
+                                first_install=True, wipe_data=wipe, chunk=chunk, env=env)
         return prof, plan, sha
 
     def backup(self, prof, plan):
@@ -326,6 +372,64 @@ class TestLayout(unittest.TestCase):
         board = h.load_board(os.path.join(os.path.dirname(HERE), "boards", "h96proplus-czs32v3.json"))
         self.assertEqual({t: v.get("format") for t, v in board["targets"].items()},
                          {"boot": "android-boot", "vendor": "erofs", "system": "erofs"})
+
+    def test_real_board_env_record_is_the_documented_one(self):
+        # INSTALL.md reads it with: dd bs=65536 skip=10048 count=1
+        board = h.load_board(REAL_BOARD)
+        self.assertEqual(h.env_record(board, REAL_DISK), (10048 * 65536, 65536))
+        self.assertIn("env", board["never_write"])           # images can never land there
+        self.assertEqual(board["env"]["set"], SET)
+
+
+class TestEnvFormat(unittest.TestCase):
+    """The environment record itself; offline, runs on any OS."""
+
+    def setUp(self):
+        self.board = h.load_board(REAL_BOARD)
+
+    def test_rebuilds_byte_for_byte_and_changes_only_two_values(self):
+        raw = env_blob(STOCK_ENV)
+        self.assertEqual(h.build_env(h.parse_env(raw), len(raw)), raw)
+        new, changes = h.env_change(self.board, raw)
+        self.assertEqual(sorted(changes), ["bootcmd", "recovery_from_flash"])
+        self.assertEqual(changes["bootcmd"], ("run storeboot", SET["bootcmd"]))
+        self.assertEqual(env_dict(new), [(k, SET.get(k, v)) for k, v in STOCK_ENV])   # same order
+        self.assertEqual(new, env_blob([(k, SET.get(k, v)) for k, v in STOCK_ENV]))  # CRC and padding
+        again, changes = h.env_change(self.board, new)
+        self.assertEqual((again, changes), (new, {}))
+
+    def test_absent_variable_is_appended(self):
+        pairs = [p for p in STOCK_ENV if p[0] != "recovery_from_flash"]
+        new, changes = h.env_change(self.board, env_blob(pairs))
+        self.assertEqual(changes["recovery_from_flash"], (None, SET["recovery_from_flash"]))
+        self.assertEqual(env_dict(new)[-1], ("recovery_from_flash", SET["recovery_from_flash"]))
+
+    def test_refuses_what_it_cannot_read_or_does_not_know(self):
+        good = env_blob(STOCK_ENV)
+        bad_crc = good[:100] + bytes([good[100] ^ 1]) + good[101:]
+        tail = bytearray(good[4:])
+        tail[-1] = 0xff
+        dirty_tail = struct.pack("<I", zlib.crc32(bytes(tail)) & 0xffffffff) + bytes(tail)
+        cases = {"crc": bad_crc, "tail": dirty_tail, "empty": env_blob([]),
+                 "bootcmd": env_blob([(k, "run bootfromnand" if k == "bootcmd" else v) for k, v in STOCK_ENV]),
+                 "boot_part": env_blob([(k, "boot_b" if k == "boot_part" else v) for k, v in STOCK_ENV]),
+                 "storeboot": env_blob([(k, "bootm 0x1080000" if k == "storeboot" else v) for k, v in STOCK_ENV]),
+                 "duplicate": env_blob(STOCK_ENV + [("bootdelay", "3")])}
+        raw = b"".join(f"{k}={v}".encode() + b"\0" for k, v in STOCK_ENV) + b"garbage\0\0"
+        raw = raw.ljust(ENV_SIZE - 4, b"\0")
+        cases["no '='"] = struct.pack("<I", zlib.crc32(raw) & 0xffffffff) + raw
+        for what, blob in cases.items():
+            with self.assertRaises(h.Refused, msg=what):
+                h.env_change(self.board, blob)
+
+    def test_summary_shows_only_a_few_variables(self):
+        s = h.env_summary(self.board, env_blob(STOCK_ENV))
+        self.assertEqual((s["crc_ok"], s["bootcmd"], s["upgrade_step"]), (True, "run storeboot", "3"))
+        self.assertEqual(s["state"], "install will set bootcmd, recovery_from_flash")
+        self.assertNotIn("02:00:00:00:00:01", json.dumps(s))
+        s = h.env_summary(self.board, env_blob([(k, SET.get(k, v)) for k, v in STOCK_ENV]))
+        self.assertEqual((s["state"], s["recovery_from_flash"]), ("already set", "bypassed"))
+        self.assertFalse(h.env_summary(self.board, b"\0" * ENV_SIZE)["crc_ok"])
 
 
 class TestDiscoverAndPlan(Base):
@@ -396,7 +500,23 @@ class TestDiscoverAndPlan(Base):
                 self.artifact("system.img", erofs_image(7 * MIB), "system"),
                 self.artifact("dtb.img", h.FDT_MAGIC + os.urandom(20000), "dtb")]
         plan, _ = h.make_plan(board, prof, self.manifest(arts), self.art, first_install=True, wipe_data=True)
-        self.assertEqual(sorted({s["target"] for s in plan["steps"]}), ["boot", "data", "dtb", "system", "vendor"])
+        self.assertEqual(sorted({s["target"] for s in plan["steps"]}),
+                         ["boot", "data", "dtb", "env", "system", "vendor"])
+
+    def test_discover_reports_the_env_without_its_contents(self):
+        rep = h.discover(self.r)
+        self.assertEqual((rep["env"]["crc_ok"], rep["env"]["upgrade_step"]), (True, "3"))
+        self.assertEqual(rep["env"]["state"], "install will set bootcmd, recovery_from_flash")
+        self.assertNotIn("02:00:00:00:00:01", json.dumps(rep))
+
+    def test_env_step_comes_last_and_keep_env_drops_it(self):
+        prof, plan, sha = self.planned()
+        env = plan["steps"][-1]
+        self.assertEqual((env["op"], env["offset"], env["size"], env["set"]), ("env", self.box.env_off, ENV_SIZE, SET))
+        self.assertEqual(plan["backup"][-1], {"name": "env.bin", "offset": self.box.env_off, "size": ENV_SIZE})
+        self.assertIn("U-Boot env: set bootcmd, recovery_from_flash", h.describe_plan(plan, sha))
+        plan, _ = h.make_plan(self.board, prof, self.manifest(self.standard()), self.art, env=False)
+        self.assertNotIn("env", [s["op"] for s in plan["steps"]])
 
 
 class TestInstall(Base):
@@ -417,6 +537,94 @@ class TestInstall(Base):
                 self.assertEqual(cur[s["size"]:], orig[s["size"]:])
             if s["op"] == "wipe":
                 self.assertEqual(self.box.read(s["offset"], s["size"]), b"\0" * s["size"])
+        # the environment: two values changed in place, every other variable and byte as before
+        self.assertEqual(self.box.env(), env_blob([(k, SET.get(k, v)) for k, v in STOCK_ENV]))
+        with open(os.path.join(bdir, "env.bin"), "rb") as f:
+            self.assertEqual(f.read(), env_blob(STOCK_ENV))
+
+    def test_env_already_set_is_left_alone(self):
+        done = env_blob([(k, SET.get(k, v)) for k, v in STOCK_ENV])
+        self.box.write(self.box.env_off, done)
+        prof, plan, sha = self.planned()
+        bdir = self.backup(prof, plan)
+        lines = []
+        h.do_install(self.r, self.profile_path, prof, self.board, plan, sha, self.art, bdir, "127.0.0.1",
+                     confirm_wipe="WIPE-" + CID[-6:], log=lines.append)
+        self.assertEqual(self.box.env(), done)
+        self.assertTrue(any("already holds these values" in l for l in lines), lines)
+
+    def test_env_problems_refuse_before_any_write(self):
+        boot_off, boot_size = h.part_of(self.board, "boot", DISK)
+        before = self.box.read(boot_off, boot_size)
+        unknown = env_blob([(k, "run bootfromnand" if k == "bootcmd" else v) for k, v in STOCK_ENV])
+        for what, env in (("bad CRC", env_blob(STOCK_ENV)[:-1] + b"\x01"), ("unknown bootcmd", unknown)):
+            self.box.write(self.box.env_off, env)
+            prof, plan, sha = self.planned()
+            bdir = self.backup(prof, plan)
+            with self.assertRaises(h.Refused, msg=what):
+                self.install(prof, plan, sha, bdir)
+            self.assertEqual(self.box.read(boot_off, boot_size), before, what)
+            self.assertEqual(self.box.env(), env, what)
+            self.assertIsNone(h.read_journal(self.profile_path), what)     # no session was started
+            shutil.rmtree(bdir)
+            os.remove(self.profile_path)
+        prof, plan, sha = self.planned(env=False)        # --keep-env: the images go in, env untouched
+        bdir = self.backup(prof, plan)
+        self.assertEqual(self.install(prof, plan, sha, bdir)["status"], "complete")
+        self.assertEqual(self.box.env(), unknown)
+
+    def test_env_changed_after_backup_is_refused(self):
+        prof, plan, sha = self.planned()
+        bdir = self.backup(prof, plan)
+        boot_off, boot_size = h.part_of(self.board, "boot", DISK)
+        before = self.box.read(boot_off, boot_size)
+        changed = env_blob(STOCK_ENV + [("zz_extra", "1")])
+        self.box.write(self.box.env_off, changed)
+        with self.assertRaisesRegex(h.Refused, "changed since the backup"):
+            self.install(prof, plan, sha, bdir)
+        self.assertEqual((self.box.read(boot_off, boot_size), self.box.env()), (before, changed))
+
+    def test_interrupted_env_write_is_redone_on_resume(self):
+        prof, plan, sha = self.planned()
+        bdir = self.backup(prof, plan)
+        real = self.r.write_staged
+
+        def power_lost(name, dev, offset):          # half the record lands, then the session dies
+            if name.startswith("env-"):
+                self.box.write(offset, os.urandom(ENV_SIZE // 2))
+                return 1, "dd: simulated power loss"
+            return real(name, dev, offset)
+
+        self.r.write_staged = power_lost
+        try:
+            with self.assertRaises(h.VerifyFailed):
+                self.install(prof, plan, sha, bdir)
+        finally:
+            self.r.write_staged = real
+        self.assertEqual(h.read_journal(self.profile_path)["steps"][-1]["state"], "writing")
+        self.assertNotEqual(self.box.env(), env_blob(STOCK_ENV))              # torn: neither old nor new
+        # only this plan's own resumed session may write over the torn record (a new session refuses:
+        # test_env_changed_after_backup_is_refused)
+        self.assertEqual(self.install(prof, plan, sha, bdir, resume=True)["status"], "complete")
+        self.assertEqual(self.box.env(), env_blob([(k, SET.get(k, v)) for k, v in STOCK_ENV]))
+
+    def test_plan_env_step_must_match_the_board(self):
+        prof, plan, sha = self.planned()
+        bdir = self.backup(prof, plan)
+        plan["steps"][-1]["set"] = dict(SET, bootcmd="run evil")
+        sha = h.sha256_bytes(h.canonical(plan).encode())
+        with self.assertRaisesRegex(h.Refused, "does not match the board"):
+            self.install(prof, plan, sha, bdir)
+        self.assertEqual(self.box.env(), env_blob(STOCK_ENV))
+
+    def test_verify_notices_a_reverted_env(self):
+        prof, plan, sha = self.planned()
+        bdir = self.backup(prof, plan)
+        self.install(prof, plan, sha, bdir)
+        h.do_verify(self.r, prof, self.board, plan)
+        self.box.write(self.box.env_off, env_blob(STOCK_ENV))
+        with self.assertRaisesRegex(h.VerifyFailed, "env"):
+            h.do_verify(self.r, prof, self.board, plan)
 
     def test_refuse_wrong_device(self):
         prof, plan, sha = self.planned()
@@ -554,6 +762,7 @@ class TestRestore(Base):
                 with open(os.path.join(bdir, e["name"]), "rb") as g:
                     self.assertEqual(self.box.read(e["offset"], e["size"]), g.read(), e["name"])
         self.assertEqual(protected_digest(self.box, self.board, DISK), before)
+        self.assertEqual(self.box.env(), env_blob(STOCK_ENV))           # the stock loader environment
 
     def test_restore_requires_token(self):
         prof, bdir = self.installed()

@@ -9,17 +9,21 @@ certificate it is signed with. This tool keeps those pins honest:
   check                     compare the pins with the latest releases on the official channels
   pin [--only ID]           move pins to the latest official release (maintainer action)
   fetch --out DIR           download the pinned APKs and verify every pinned property
-  install --serial S --dir DIR [--keep-home]
-                            install the verified APKs on a running box over adb and make the
-                            pinned launcher ("home": true) the home screen
+  install --serial S --dir DIR [--keep-home] [--keep-video-preset]
+                            install the verified APKs on a running box over adb, make the
+                            pinned launcher ("home": true) the home screen and give SmartTube the
+                            pinned video preset ("video_preset") unless you chose one yourself
   tune --serial S [--keep-freezer]
                             settings Alfa's external players need on Android 15
-  status --serial S         read-only: what of this list is on the box, the home screen, Alfa
+  status --serial S         read-only: what of this list is on the box, the home screen, SmartTube's
+                            video preset, Alfa
 
 Standard library only, Python 3.8+, Linux, macOS or Windows.
 Exit status: 0 ok, 2 usage, 3 refused, 4 network or adb error, 5 verification failed.
 """
 import argparse
+import base64
+import binascii
 import datetime
 import hashlib
 import json
@@ -34,7 +38,7 @@ import urllib.error
 import urllib.request
 import zipfile
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PINS = os.path.join(HERE, "apps.json")
 USER_AGENT = f"h96apps/{VERSION} (+https://github.com/lenin2001/h96proplus-a15-community)"
@@ -43,6 +47,20 @@ MIB = 1 << 20
 MIN_INSTALLABLE_TARGET_SDK = 24
 # The home screen is a role since Android 10; RoleManager keeps it across reboots and updates.
 HOME_ROLE = "android.app.role.HOME"
+
+# SmartTube keeps its player settings in a plain file, not in shared_prefs: fields joined by
+# "%OB%", field 9 the chosen video format as ExoFormatItem.toString(). Read from the 32.85
+# source (PlayerData.restoreState/persistStateInt, ExoFormatItem, SharedModules Helpers).
+SMARTTUBE = "org.smarttube.beta"
+ST_PLAYER_FILE = "files/app_prefs/video_player_data"
+ST_DELIM = "%OB%"
+ST_FORMAT_FIELD = 9
+# Fields 0..8 of a file SmartTube has not written yet. Its int parsers take their default for
+# "null", but "null" reads as boolean false, so the three booleans carry their defaults.
+ST_FRESH_HEAD = ["null", "null", "null", "null", "false", "true", "true", "null", "null"]
+VIDEO_PRESET = re.compile(r"^(\d{3,4}),(\d{3,4}),(24|25|30|48|50|60),(avc|vp9|av01)$")
+ST_MENU = "Settings > Player > Video presets"
+UPLOAD = "/data/local/tmp/h96apps-upload.tmp"     # adb shell may write here; root copies it on
 
 
 class Refused(Exception):
@@ -401,6 +419,9 @@ def load_pins(path):
             raise Refused(f"pin {a['id']}: unsafe file name or non-HTTPS URL")
         if not isinstance(a.get("home", False), bool):
             raise Refused(f"pin {a['id']}: 'home' must be true or false")
+        vp = a.get("video_preset")
+        if vp is not None and (a["package"] != SMARTTUBE or not isinstance(vp, str) or not VIDEO_PRESET.match(vp)):
+            raise Refused(f"pin {a['id']}: 'video_preset' is a SmartTube Beta preset 'width,height,fps,codec'")
     homes = [a["id"] for a in pins["apps"] if a.get("home")]
     if len(homes) > 1:
         raise Refused("only one pinned app can be the home screen, found: " + ", ".join(homes))
@@ -509,6 +530,56 @@ class Adb:
 
     def set_home(self, package):
         self.run("shell", f"cmd role add-role-holder --user 0 {HOME_ROLE} {package}", timeout=60)
+
+    # An app's private files need root: the userdebug build has su for the adb shell.
+    def has_root(self):
+        rc, out = self.run("shell", "su 0 id -u", check=False, timeout=60)
+        return rc == 0 and out.strip().splitlines()[-1:] == ["0"]
+
+    def root(self, cmd, timeout=120):
+        if "'" in cmd:
+            raise ValueError("root commands must not contain single quotes")
+        return self.run("shell", f"su 0 sh -c '{cmd}'", timeout=timeout)[1]
+
+    def read_root_file(self, path):
+        """The file's bytes, or None if it does not exist."""
+        out = self.root(f"if [ -f {path} ]; then base64 {path}; else echo H96-NO-FILE; fi")
+        if out.strip() == "H96-NO-FILE":
+            return None
+        try:
+            return base64.b64decode("".join(out.split()), validate=True)
+        except (binascii.Error, ValueError):
+            raise NetError(f"unexpected answer while reading {path}: {out[:120]}")
+
+    def write_app_file(self, package, rel, data):
+        """Write `data` as the app's own private file /data/data/<package>/<rel>: the app's owner,
+        mode and SELinux label, missing directories created like the app would, replaced atomically."""
+        base = f"/data/data/{package}"
+        owner = self.root(f"stat -c %u:%g {base}").strip()
+        label = (self.root(f"ls -Zd {base}").split() or [""])[0]
+        if not re.match(r"^\d+:\d+$", owner) or not re.match(r"^u:object_r:[a-z_]+:s0(:c\d+(,c\d+)*)?$", label):
+            raise NetError(f"cannot read the owner and label of {base}: {owner!r} {label!r}")
+        cmds, path = ["set -e"], base
+        for part in rel.split("/")[:-1]:
+            path = f"{path}/{part}"
+            mode = "771" if path == f"{base}/files" else "700"
+            cmds.append(f"if [ ! -d {path} ]; then mkdir {path}; chown {owner} {path}; chmod {mode} {path}; "
+                        f"chcon {label} {path}; fi")
+        f = f"{base}/{rel}"
+        cmds += [f"cat {UPLOAD} > {f}.h96new", f"chown {owner} {f}.h96new", f"chmod 600 {f}.h96new",
+                 f"chcon {label} {f}.h96new", f"mv {f}.h96new {f}"]
+        # the bytes travel as a file: a command line is limited (32767 characters on Windows)
+        fd, local = tempfile.mkstemp(prefix="h96apps-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
+            self.run("push", local, UPLOAD, timeout=120)
+        finally:
+            os.remove(local)
+        try:
+            self.root("; ".join(cmds))
+        finally:
+            self.run("shell", f"rm -f {UPLOAD}", check=False, timeout=60)
 
 
 def install_action(app, installed_vc):
@@ -651,6 +722,11 @@ def cmd_install(args):
         print(f"{home['id']}: home screen left as it is (--keep-home): {', '.join(box.home_holders()) or 'unset'}")
     elif home:
         make_home(box, home, args.serial)
+    st = next((app for app, _, _ in ready if app.get("video_preset")), None)
+    if st and args.keep_video_preset:
+        print(f"{st['id']}: video preset left as it is (--keep-video-preset)")
+    elif st:
+        set_video_preset(box, st)
     for m in pins.get("manual", []):
         print(f"manual: {m['name']} ({m['package']}) — {m.get('note', '')}")
 
@@ -668,6 +744,81 @@ def make_home(box, app, serial):
     undo = (f"adb -s {serial} shell cmd role add-role-holder --user 0 {HOME_ROLE} {before[0]}" if before
             else "choose the launcher on the box when HOME asks")
     print(f"{app['id']}: now the home screen (was {', '.join(before) or 'unset'}). Undo: {undo}")
+
+
+def st_stored(spec):
+    """How SmartTube stores the video preset 'width,height,fps,codec' (ExoFormatItem.toString)."""
+    w, ht, fps, codec = VIDEO_PRESET.match(spec).groups()
+    return f"0,0,null,{codec},{w},{ht},{float(fps)},null,true,-1,false"
+
+
+def st_describe(stored):
+    """'1080p 30fps avc' for a chosen preset, otherwise 'automatic'."""
+    f = (stored or "").split(",")
+    if len(f) >= 9 and f[0] == "0" and f[8] == "true":
+        try:
+            return f"{int(f[5])}p {float(f[6]):g}fps {f[3]}"
+        except ValueError:
+            pass
+    return "automatic (no preset chosen)"
+
+
+def st_change(data, spec):
+    """(new contents, current stored format, verdict) for SmartTube's player file (None: no file yet).
+    verdict: 'set' (write the new contents), 'same' (already the preset) or 'own' (the user chose
+    another preset: leave it). Every field but the video format stays as it was."""
+    want = st_stored(spec)
+    fields = data.split(ST_DELIM) if data and data.strip() else []
+    cur = fields[ST_FORMAT_FIELD] if len(fields) > ST_FORMAT_FIELD else None
+    if cur == want:
+        return None, cur, "same"
+    if cur not in (None, "", "null") and not cur.startswith("0,"):
+        raise Refused("SmartTube's player settings have a layout this tool does not know; nothing changed")
+    if st_describe(cur) != st_describe(None):
+        return None, cur, "own"
+    if len(fields) <= ST_FORMAT_FIELD:
+        fields = fields + ST_FRESH_HEAD[len(fields):] + [want]
+    else:
+        fields[ST_FORMAT_FIELD] = want
+    return ST_DELIM.join(fields), cur, "set"
+
+
+def st_current(box, app):
+    """SmartTube's stored video format, or a reason why it cannot be read (read-only)."""
+    pkg = app["package"]
+    if not box.has_root():
+        return None, "unknown: no root shell on this box (not a userdebug build?)"
+    prefs = box.read_root_file(f"/data/data/{pkg}/shared_prefs/{pkg}_preferences.xml") or b""
+    if re.search(rb'name="multi_profiles"\s+value="true"', prefs):
+        return None, "per-account profiles are on: each account keeps its own video preset"
+    raw = box.read_root_file(f"/data/data/{pkg}/{ST_PLAYER_FILE}")
+    return (raw.decode("utf-8", "replace") if raw is not None else None), None
+
+
+def set_video_preset(box, app):
+    """Give SmartTube the pinned video preset, as on the maintainer's unit, unless the user chose
+    a preset of their own. 'Disabled' in SmartTube's list is SmartTube choosing by itself."""
+    pkg, name = app["package"], st_describe(st_stored(app["video_preset"]))
+    if box.installed_version(pkg) is None:
+        print(f"{app['id']}: not installed, video preset not set")
+        return
+    data, why = st_current(box, app)
+    if why:
+        print(f"{app['id']}: video preset not set ({why}); choose {name} in SmartTube: {ST_MENU}")
+        return
+    new, cur, verdict = st_change(data, app["video_preset"])
+    if verdict == "same":
+        print(f"{app['id']}: video preset already {name}")
+        return
+    if verdict == "own":
+        print(f"{app['id']}: your own video preset {st_describe(cur)} is kept (the project's is {name})")
+        return
+    box.shell(f"am force-stop {pkg}")              # a running SmartTube would write its copy back
+    box.write_app_file(pkg, ST_PLAYER_FILE, new.encode("utf-8"))
+    if box.read_root_file(f"/data/data/{pkg}/{ST_PLAYER_FILE}") != new.encode("utf-8"):
+        raise VerifyFailed(f"{app['id']}: SmartTube's player settings did not take the video preset")
+    print(f"{app['id']}: video preset {name} (was: {st_describe(cur)}), as on the maintainer's unit; "
+          f"other player settings unchanged. Change it in SmartTube: {ST_MENU} ('Disabled' lets it choose)")
 
 
 ALFA = "com.hd.videoboxalfa"
@@ -732,6 +883,17 @@ def cmd_status(args):
     if home:
         note = " (the pinned launcher)" if holders == [home["package"]] else f" (pinned launcher: {home['package']})"
     print(f"{'home screen':<15} {', '.join(holders) or 'unset'}{note}")
+    st = next((a for a in pins["apps"] if a.get("video_preset")), None)
+    if st and box.installed_version(st["package"]) is not None:
+        data, why = st_current(box, st)
+        if why:
+            print(f"{'smarttube video':<15} {why}")
+        else:
+            fields = data.split(ST_DELIM) if data and data.strip() else []
+            cur = st_describe(fields[ST_FORMAT_FIELD] if len(fields) > ST_FORMAT_FIELD else None)
+            want = st_describe(st_stored(st["video_preset"]))
+            print(f"{'smarttube video':<15} {cur}" + (" (the pinned preset)" if cur == want
+                                                       else f" (pinned preset: {want})"))
     if box.installed_version(ALFA) is not None:
         exempt = ALFA in box.shell("cmd deviceidle whitelist", check=False)
         freezer = box.shell(f"settings get global {FREEZER}", check=False).strip()
@@ -777,6 +939,8 @@ def main(argv=None):
             p.add_argument("--only", nargs="*")
             p.add_argument("--keep-home", action="store_true",
                            help="do not make the pinned launcher the home screen")
+            p.add_argument("--keep-video-preset", action="store_true",
+                           help="do not touch SmartTube's video preset")
         if name == "tune":
             p.add_argument("--keep-freezer", action="store_true",
                            help="leave the cached-app freezer on (system-wide setting)")
