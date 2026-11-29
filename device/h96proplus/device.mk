@@ -685,6 +685,23 @@ PRODUCT_VENDOR_PROPERTIES += \
 PRODUCT_LOCALES := ru_RU en_US
 
 # ---------------------------------------------------------------------------
+# Загрузочная анимация
+# ---------------------------------------------------------------------------
+# Without it the stock loader's logo stays on screen, smeared, for the whole
+# Android boot: the bootanimation service finds no zip and exits at once. The
+# maintainer's unit has carried this animation in /system/media since
+# 2026-09-18 (REFERENCE-UNIT.md). The zip is a build output and is not in git:
+# tools/bootanim/make-bootanim.py writes it, with the STORED entries that
+# bootanimation needs (DEVELOPMENT.md). A missing zip stops lunch here instead
+# of producing an image without it.
+H96_BOOTANIMATION := device/h96proplus/bootanimation.zip
+ifeq ($(wildcard $(H96_BOOTANIMATION)),)
+$(error $(H96_BOOTANIMATION) is missing. Create it with: python3 tools/bootanim/make-bootanim.py --zip device/h96proplus/bootanimation.zip (in the repository, before device/h96proplus is copied into the AOSP tree; see DEVELOPMENT.md))
+endif
+PRODUCT_COPY_FILES += \
+    $(H96_BOOTANIMATION):$(TARGET_COPY_OUT_SYSTEM)/media/bootanimation.zip
+
+# ---------------------------------------------------------------------------
 # Лаунчер
 # ---------------------------------------------------------------------------
 # Public builds: the home screen is the project's own MovieLauncher

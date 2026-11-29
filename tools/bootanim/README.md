@@ -38,19 +38,37 @@ span ends) rather than a per-pixel Python loop over two million pixels. A frame 
 
 ## Build and package
 
+For the AOSP build (DEVELOPMENT.md), from the repository root, before `device/h96proplus` is
+copied into the AOSP tree:
+
 ```bash
-python3 make-bootanim.py build
-cd build && zip -0 -q -r ../bootanimation.zip desc.txt part0
+python3 tools/bootanim/make-bootanim.py --zip device/h96proplus/bootanimation.zip
 ```
 
-**`zip -0` matters.** Entries must be *stored*, not deflated — `bootanimation` mmaps them.
+The script writes the zip itself: 25 entries (`desc.txt` and 24 frames), all **stored**, with
+fixed timestamps and attributes, so it does not depend on the `zip` tool or the host. It checks
+the result before replacing the file. On 2026-11-29 the same script gave byte-identical zips on
+Windows and on Ubuntu 24.04 (SHA-256 `9354300e…`, 369 415 bytes); its frames are byte-identical
+to those of the earlier version of the script that made the maintainer's animation.
+
+**Stored entries matter.** `bootanimation` mmaps the entries: a deflated zip is not played.
 `unzip -v` must show `Stored` for every entry.
+
+To look at the frames: `python3 tools/bootanim/make-bootanim.py tools/bootanim/build` writes
+`desc.txt` and `part0/*.png` into that directory (the same bytes as in the zip).
 
 ## Install
 
 It goes into the system image, not `/data`, at `/system/media/bootanimation.zip`.
-The graft follows the established recipe: mount the currently installed image read-only, `cp -a`
-the tree out with owners/modes/xattrs, add the new directory and file, and repack with
+
+**Public build.** `device/h96proplus/device.mk` copies `device/h96proplus/bootanimation.zip` there
+(`PRODUCT_COPY_FILES`); if the zip is missing, `lunch` stops with the command to create it, so an
+image without the animation cannot be built by accident. The SELinux label comes from the
+ordinary `/system` file contexts.
+
+**Maintainer's unit (history).** The animation was grafted into the installed image on
+2026-09-18 (`system-graft5`): mount the currently installed image read-only, `cp -a` the tree out
+with owners/modes/xattrs, add the new directory and file, and repack with
 `mkfs.erofs -zlz4hc,9 -b4096`.
 
 Both new entries must carry the same label as the rest of `/system`:

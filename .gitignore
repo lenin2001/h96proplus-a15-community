@@ -18,6 +18,11 @@ kernel/firmware/ath10k/QCA9377/hw1.0/LICENSE.QualcommAtheros_ath10k
 # Mesa/Panfrost, libdrm, libc++ are built locally; prebuilt .so files are not distributed
 device/h96proplus/mesa/lib64/
 
+# Boot animation: written by tools/bootanim/make-bootanim.py before the AOSP build
+device/h96proplus/bootanimation.zip
+device/h96proplus/bootanimation.zip.tmp
+tools/bootanim/build/
+
 # Your installer data identifies YOUR unit (eMMC CID): keep it private
 *.profile.json
 *.journal.json

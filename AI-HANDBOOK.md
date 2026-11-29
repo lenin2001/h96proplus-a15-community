@@ -153,6 +153,16 @@ rescue (`dd … skip=10048` при `bs=65536`, то есть 628 МиБ) и оп
 
 - **Цель — `h96proplus-trunk_staging-userdebug`.** Другая цель запускает
   полную пересборку. **[журнал]**
+- **`lunch` падает с `bootanimation.zip is missing`** — не сделан шаг
+  `tools/bootanim/make-bootanim.py --zip device/h96proplus/bootanimation.zip`.
+  Не запаковывайте кадры своим `zip` с сжатием: deflate-записи
+  `bootanimation` не проигрывает, и на экране снова будет смазанный
+  логотип загрузчика. **[код] + [хост]**
+- **Новый анализ soong (около часа и 17 ГБ памяти) запускает любая правка
+  `Android.bp` и любая правка `PRODUCT_COPY_FILES` или `PRODUCT_PACKAGES`:**
+  они входят в `out/soong/soong.h96proplus.variables`. 29.11 одна новая строка
+  `PRODUCT_COPY_FILES` для анимации снова запустила полный анализ. Планируйте
+  время и память. **[хост]**
 - **`lunch` нельзя в конвейер** (уходит в подоболочку, `TARGET_PRODUCT`
   пустеет), **`set -u` ломает `envsetup.sh`** (симптом —
   `m: command not found`). **[журнал]**
@@ -318,6 +328,10 @@ rescue (`dd … skip=10048` при `bs=65536`, то есть 628 МиБ) и оп
   `cmd deviceidle whitelist +com.hd.videoboxalfa` (`apps/h96apps.py tune`);
   отключение freezer работает, но действует на всю систему. Прямая
   CDN-ссылка проверяет другой путь, чем прокси Альфы. **[железо]**
+- **`cached_apps_freezer`: отмена — `device_default`, не `delete`.** С 29.11
+  образ при каждой загрузке ставит `disabled`, если значение не задано
+  (`apply-max-performance.sh`). После `settings delete` заморозка снова
+  выключится на следующей загрузке. **[код]**
 - **Подписи.** F-Droid переподписывает Aurora Store своим ключом; авторская
   подпись — у сборок с сайта автора, из GitLab и IzzyOnDroid. Другая подпись
   не обновит установленную копию (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`).

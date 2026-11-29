@@ -19,6 +19,8 @@ Ethernet RTL8211F, Wi-Fi/BT QCA9377. Надпись «3G» на наклейке
 | `init.h96proplus.rc`, `ueventd.rc`, `watchdogd.rc` | init устройства, сторож, порядок старта служб |
 | `bootwatchdog.sh` | сторож загрузки: аппаратная перезагрузка, если init завис |
 | `h96-standby.sh` | снимает служебный wakelock, когда ядро умеет будиться пультом |
+| `apply-max-performance.sh` | настройки при каждой загрузке: анимации, частоты, LeanbackIME, выключенная заморозка кэшированных приложений (пока значение не задано) |
+| `bootanimation.zip` | загрузочная анимация в `/system/media`; **не в git**, её пишет `tools/bootanim/make-bootanim.py --zip` до сборки, без неё `lunch` останавливается |
 | `h96mouse/` | демон режима мыши: кнопка пульта, стрелки — движение, OK — клик |
 | `remote/` | таблица кодов пульта (NEC), `irkeymap`, keylayout |
 | `media/` | `media_codecs*.xml`, seccomp-политики Codec2 и mediaextractor |

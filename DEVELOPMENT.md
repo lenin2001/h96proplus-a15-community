@@ -69,6 +69,7 @@ build/build-kernel.sh linux kout       # kout — новый, ещё не сущ
 ```bash
 sudo apt install abootimg                    # упаковщик boot.img (mkbootimg.sh, rescue/mkrescue.sh)
 build/fetch-firmware.sh                      # микрокод meson-vdec и Wi-Fi QCA9377, сверка SHA-256
+python3 tools/bootanim/make-bootanim.py --zip device/h96proplus/bootanimation.zip   # загрузочная анимация
 (cd launcher && ./gradlew assembleRelease)   # затем APK — в device/h96proplus/prebuilt-apps/
 build/mkbootimg.sh --kernel kout/arch/arm64/boot/Image.gz \
     --ramdisk $AOSP_ROOT/out/target/product/h96proplus/ramdisk.img \
@@ -78,6 +79,12 @@ build/mkbootimg.sh --kernel kout/arch/arm64/boot/Image.gz \
 Лаунчеру нужны JDK (не JRE) и Android SDK с платформой 35; окружение и
 копирование `app-release-unsigned.apk` под именем `MovieLauncher.apk` — в
 [launcher/README.md](launcher/README.md#сборка). Собирайте на ext4, не на `/mnt/c`.
+
+Загрузочная анимация (робот Android, 1920×1080, около 20–40 с на генерацию)
+нужна сборке обязательно: без `device/h96proplus/bootanimation.zip` команда
+`lunch` останавливается с подсказкой. Записи zip несжатые, иначе
+`bootanimation` его не проиграет — подробности в
+[tools/bootanim/README.md](tools/bootanim/README.md).
 
 `mkbootimg.sh` берёт разметку для `blkdevparts` из описания платы установщика,
 чтобы ядро и установщик видели одни и те же разделы.
@@ -93,7 +100,8 @@ repo init -u https://android.googlesource.com/platform/manifest -b android-15.0.
 repo sync -c -j8
 ```
 
-1. `build/fetch-firmware.sh`, затем `device/h96proplus` → `$AOSP_ROOT/device/h96proplus`
+1. `build/fetch-firmware.sh` и `tools/bootanim/make-bootanim.py --zip
+   device/h96proplus/bootanimation.zip` (раздел выше), затем `device/h96proplus` → `$AOSP_ROOT/device/h96proplus`
    и `kernel/firmware` → `$AOSP_ROOT/kernel/firmware` (оттуда `device.mk` берёт
    Wi-Fi firmware); файлы `aosp-overlay/…` поверх одноимённых путей AOSP
    (для `external/v4l2_codec2` — модуль целиком).
@@ -158,6 +166,20 @@ repo sync -c -j8
 
 **На приставке образы этой сборки не загружались** — сборка подтверждает
 рецепт, но не работу системы.
+
+**Дополнение 29.11.2026: загрузочная анимация.** На том же дереве и `out/`
+изменены только `device.mk` и `apply-max-performance.sh`, плюс добавлен zip.
+- Без `bootanimation.zip` `lunch` останавливается на `device.mk` с командой,
+  которая его создаёт.
+- Zip, сделанный генератором в Ubuntu, побайтно равен сделанному в Windows.
+- Инкрементальная `m -j3` прошла за 53 минуты: новая строка
+  `PRODUCT_COPY_FILES` попадает в переменные soong, поэтому анализ
+  повторяется.
+- `system/media/bootanimation.zip` лежит в `system.img` (проверено через
+  `simg2img` и `fsck.erofs --extract`) и побайтно равен исходному: 369 415
+  байт, 0644, root, с меткой SELinux из file_contexts.
+- В `vendor/etc` — новый `apply-max-performance.sh`.
+- `system.img` вырос с 830 181 560 до 830 410 936 байт (sparse).
 
 В WSL2 учтите: когда закрывается последний сеанс `wsl.exe`, WSL выключает весь
 дистрибутив — вместе со службами systemd и фоновыми процессами. На время

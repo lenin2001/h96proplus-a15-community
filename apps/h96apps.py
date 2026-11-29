@@ -691,14 +691,18 @@ def cmd_tune(args):
     # 2. About two minutes after an external player takes the foreground, the cached-app freezer
     #    stops Alfa's process and with it the proxy: seeking dies, then the video ends early.
     #    Android has no per-app exemption, so the maintainer's unit runs with the freezer off.
+    #    Public images since 2026-11-29 set the same value at boot while it is unset.
     if args.keep_freezer:
-        print(f"{FREEZER} left as it is (--keep-freezer): long external playback from Alfa may stop")
+        now = box.shell(f"settings get global {FREEZER}", check=False).strip()
+        print(f"{FREEZER} left as it is (--keep-freezer): {now}"
+              + ("" if now == "disabled" else "; long external playback from Alfa may stop"))
         return
     box.shell(f"settings put global {FREEZER} disabled")
     if box.shell(f"settings get global {FREEZER}").strip() != "disabled":
         raise VerifyFailed(f"{FREEZER} did not change")
     print(f"{FREEZER}=disabled: the freezer is off for ALL apps, as on the maintainer's unit; reboot once "
-          f"so that it surely applies. Undo: adb -s {args.serial} shell settings delete global {FREEZER}")
+          f"so that it surely applies. Undo: adb -s {args.serial} shell settings put global {FREEZER} "
+          f"device_default (not 'delete': the image disables an unset freezer again at boot)")
 
 
 def cmd_status(args):

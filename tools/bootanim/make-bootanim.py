@@ -6,11 +6,16 @@ per-row spans: for every output row the shapes contribute an [x0,x1] float inter
 several sub-rows and with fractional coverage at the span ends, which gives clean anti-aliasing
 without a per-pixel Python loop over 2 million pixels.
 
-Output tree:
-    build/desc.txt          "<w> <h> <fps>" + one part, looping forever
-    build/part0/0000.png…   the frames
+Usage:
+    make-bootanim.py --zip device/h96proplus/bootanimation.zip   what the AOSP build installs
+    make-bootanim.py [DIR]                                       the tree, for looking at frames
+
+The tree is DIR/desc.txt ("<w> <h> <fps>" + one part, looping forever) and DIR/part0/0000.png…
+The zip holds the same files. Its entries are STORED (bootanimation mmaps them, deflated entries
+are not played) and carry fixed timestamps and attributes, so the same script gives the same
+zip on every host.
 """
-import math, os, struct, sys, zlib
+import argparse, math, os, struct, sys, zipfile, zlib
 from array import array
 
 W, H = 1920, 1080
@@ -19,8 +24,7 @@ FRAMES = 24
 SUB = 4                      # vertical sub-samples per row
 BG = (0, 0, 0)               # black
 FG = (0x3D, 0xDC, 0x84)      # Android green
-
-OUT = sys.argv[1] if len(sys.argv) > 1 else "build"
+DESC = '%d %d %d\np 0 0 part0\n' % (W, H, FPS)
 
 # ---------------------------------------------------------------- shape model
 # Design space is 1000 wide x 1000 tall; the robot is drawn there and then scaled.
@@ -155,8 +159,8 @@ def raster(add, sub, ox, oy, k):
                         cov[base + i1] += (pb - i1) * contrib
     return cov
 
-def png(path, cov):
-    """8-bit RGB PNG from the coverage buffer."""
+def png(cov):
+    """8-bit RGB PNG (bytes) from the coverage buffer."""
     rows = bytearray()
     fr, fg, fb = FG
     br, bg, bb = BG
@@ -178,31 +182,71 @@ def png(path, cov):
         c = struct.pack('>I', len(data)) + tag + data
         return c + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
     ihdr = struct.pack('>IIBBBBB', W, H, 8, 2, 0, 0, 0)
-    with open(path, 'wb') as f:
-        f.write(b'\x89PNG\r\n\x1a\n')
-        f.write(chunk(b'IHDR', ihdr))
-        f.write(chunk(b'IDAT', zlib.compress(bytes(rows), 9)))
-        f.write(chunk(b'IEND', b''))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', ihdr)
+            + chunk(b'IDAT', zlib.compress(bytes(rows), 9)) + chunk(b'IEND', b''))
 
 # ---------------------------------------------------------------- build
-part = os.path.join(OUT, 'part0')
-os.makedirs(part, exist_ok=True)
+def frames():
+    """(name, bytes) of desc.txt and every frame, in the order they go into the zip."""
+    yield 'desc.txt', DESC.encode('ascii')
+    # fit the 1000-unit design to ~58% of the screen height, centred
+    k = (H * 0.58) / 1000.0
+    for i in range(FRAMES):
+        # gentle breathing so the screen is visibly alive rather than a frozen frame
+        t = i / FRAMES
+        scale = 1.0 + 0.030 * math.sin(2 * math.pi * t)
+        kk = k * scale
+        ox = W / 2.0 - 500.0 * kk
+        oy = H / 2.0 - 500.0 * kk
+        add, sub = robot()
+        yield 'part0/%04d.png' % i, png(raster(add, sub, ox, oy, kk))
+        print('frame %02d/%d' % (i + 1, FRAMES), flush=True)
 
-# fit the 1000-unit design to ~58% of the screen height, centred
-k = (H * 0.58) / 1000.0
-for i in range(FRAMES):
-    # gentle breathing so the screen is visibly alive rather than a frozen frame
-    t = i / FRAMES
-    scale = 1.0 + 0.030 * math.sin(2 * math.pi * t)
-    kk = k * scale
-    ox = W / 2.0 - 500.0 * kk
-    oy = H / 2.0 - 500.0 * kk
-    add, sub = robot()
-    cov = raster(add, sub, ox, oy, kk)
-    png(os.path.join(part, '%04d.png' % i), cov)
-    print('frame %02d/%d' % (i + 1, FRAMES), flush=True)
+def stored(z, name, data):
+    zi = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+    zi.compress_type = zipfile.ZIP_STORED
+    zi.create_system = 3                     # "unix" on every host, so the bytes do not depend on it
+    zi.external_attr = 0o100644 << 16
+    z.writestr(zi, data)
 
-with open(os.path.join(OUT, 'desc.txt'), 'w', newline='\n') as f:
-    f.write('%d %d %d\n' % (W, H, FPS))
-    f.write('p 0 0 part0\n')
-print('desc.txt written')
+def check_zip(path):
+    with zipfile.ZipFile(path) as z:
+        infos = z.infolist()
+        names = [i.filename for i in infos]
+        if names[0] != 'desc.txt' or z.read('desc.txt').decode('ascii') != DESC:
+            sys.exit('%s: desc.txt is missing or wrong' % path)
+        if len(names) != FRAMES + 1 or any(i.compress_type != zipfile.ZIP_STORED for i in infos):
+            sys.exit('%s: expected %d stored entries' % (path, FRAMES + 1))
+        if z.testzip() is not None:
+            sys.exit('%s: CRC error' % path)
+
+def main():
+    ap = argparse.ArgumentParser(description='Android boot animation for the H96 (Android robot).')
+    ap.add_argument('tree', nargs='?', help='also write desc.txt and part0/*.png into this directory')
+    ap.add_argument('--zip', help='write bootanimation.zip here (stored entries, fixed timestamps)')
+    a = ap.parse_args()
+    if not a.tree and not a.zip:
+        a.tree = 'build'
+    z = tmp = None
+    if a.zip:
+        os.makedirs(os.path.dirname(os.path.abspath(a.zip)), exist_ok=True)
+        tmp = a.zip + '.tmp'
+        z = zipfile.ZipFile(tmp, 'w', zipfile.ZIP_STORED)
+    for name, data in frames():
+        if a.tree:
+            path = os.path.join(a.tree, *name.split('/'))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'wb') as f:
+                f.write(data)
+        if z:
+            stored(z, name, data)
+    if z:
+        z.close()
+        check_zip(tmp)
+        os.replace(tmp, a.zip)
+        print('%s written: %d stored entries' % (a.zip, FRAMES + 1))
+    if a.tree:
+        print('tree written to %s' % a.tree)
+
+if __name__ == '__main__':
+    main()

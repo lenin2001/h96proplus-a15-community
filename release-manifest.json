@@ -61,7 +61,7 @@
     "binaries_included": false,
     "pinned": "Monet Launcher 1.1.2, SmartTube Beta 32.85, VLC for Android 3.7.1, Aurora Store 4.8.4 (2026-11-27): official URL, size, SHA-256, package, versionCode and signing certificate",
     "home_screen": "Monet Launcher is pinned with \"home\": true; install gives it the HOME role and verifies the change (--keep-home skips it). It is not built into the image because its repository publishes no licence; MovieLauncher stays in the image as the fallback",
-    "device_settings": "tune, only when Alfa is installed: deviceidle exemption for com.hd.videoboxalfa and cached_apps_freezer=disabled (system-wide; --keep-freezer skips it), as on the maintainer's unit",
+    "device_settings": "tune, only when Alfa is installed: deviceidle exemption for com.hd.videoboxalfa and cached_apps_freezer=disabled (system-wide; --keep-freezer skips it), as on the maintainer's unit. Since 2026-11-29 the image itself sets cached_apps_freezer=disabled at boot while the value is unset (apply-max-performance.sh); undo with device_default, not delete",
     "read_only_check": "python3 apps/h96apps.py status --serial <box>:5555",
     "tested": "24 host tests, install/tune/status against a simulated adb box; check and fetch against the official channels on 2026-11-27",
     "hardware": "these versions and commands not tested on the device; the maintainer's unit runs Monet 1.0.76 from its own image (REFERENCE-UNIT.md)"
@@ -73,7 +73,9 @@
     "vendor": "vendor-graft9.img, sha256 35a65eda346dc08505774538dcf1174a52d5f7069d61b731c82ef504d61d8492 (grafted, not a clean build)",
     "system": "system-graft5.img, 926183424 bytes, sha256 e0c398e222483c653ca8b1724697edaa4cf2b51c1b87f69831470c2ab59c7de8 (grafted onto a private base that contains five non-working Google packages; not reproduced by the public build)",
     "dtb": "26f81f595d10487f92674e681f9809a763a7aed3d66ba4ff09f6d30205a3ffc9 in both reserved records",
-    "images_published": false
+    "images_published": false,
+    "public_build_matches": "kernel tree and DTB; boot animation in /system/media (since 2026-11-29, tools/bootanim); POWER long press nothing, LeanbackIME and cached_apps_freezer=disabled as image defaults; Monet as home screen through apps/h96apps.py install",
+    "public_build_differs": "vendor and system are clean builds, not grafts; no Google packages; Monet in /data instead of /system/app, MovieLauncher kept as fallback; ADB requires the computer's key; U-Boot env change stays manual (STATUS.md blocker 4); accounts and in-app choices are never carried over"
   },
   "data_policy": {
     "owner_userdata_included": false,
@@ -93,7 +95,13 @@
     "rescue_environment": "unauthenticated root telnet while running - use a direct cable or an isolated network"
   },
   "verification": {
-    "clean_build": "kernel: prepared from v7.1 and built in a fresh directory (kernel/README.md); Mesa: recipe run on the build host; AOSP: full build of this tree completed 2026-10-15 from a fresh clone (see aosp_build_check); none of its images booted on hardware yet",
+    "boot_animation_check": {
+      "date": "2026-11-29",
+      "method": "incremental build on the 2026-10-15 tree and out/ with only device.mk, apply-max-performance.sh and the generated bootanimation.zip changed",
+      "results": "lunch stops with the generating command while the zip is missing; the generator gives the same zip on Windows and Ubuntu 24.04 (sha256 9354300e3d4b9a585b0d356d5c4feb204ea43b02c9440e590912cb10c44ea5df, 369415 bytes, 25 stored entries); m -j3 rc=0 in 53 min (PRODUCT_COPY_FILES is a soong variable, so the analysis reran); /system/media/bootanimation.zip in system.img byte-identical to the generated zip (simg2img + fsck.erofs --extract), 0644 root with a SELinux xattr; new apply-max-performance.sh in vendor/etc; system.img 830410936 bytes sparse",
+      "hardware": "not booted"
+    },
+    "clean_build":"kernel: prepared from v7.1 and built in a fresh directory (kernel/README.md); Mesa: recipe run on the build host; AOSP: full build of this tree completed 2026-10-15 from a fresh clone (see aosp_build_check); none of its images booted on hardware yet",
     "aosp_build_check": {
       "date": "2026-10-15",
       "method": "DEVELOPMENT.md run end to end from a fresh clone of this repository on a new android-15.0.0_r36 checkout (repo init --depth=1), on a separate disk, without access to the maintainer's tree",

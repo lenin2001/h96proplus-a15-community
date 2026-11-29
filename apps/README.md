@@ -119,15 +119,20 @@ HOME и для Альфы — есть ли исключение `deviceidle` и
    сначала перестаёт работать перемотка, потом ролик кончается раньше
    времени. Исключения для одного приложения в Android нет, поэтому `tune`
    выключает заморозку для всех (`cached_apps_freezer=disabled`). После этого
-   один раз перезагрузите приставку. Не хотите общесистемной настройки —
-   `--keep-freezer`.
+   один раз перезагрузите приставку. С 29.11.2026 публичный образ и сам
+   ставит это значение при загрузке, пока оно не задано
+   (`device/h96proplus/apply-max-performance.sh`), так что `tune` здесь
+   нужен для образов без этой правки. `--keep-freezer` пропускает этот шаг.
 
 Отменить:
 
 ```bash
 adb -s 192.168.1.50:5555 shell cmd deviceidle whitelist -com.hd.videoboxalfa
-adb -s 192.168.1.50:5555 shell settings delete global cached_apps_freezer
+adb -s 192.168.1.50:5555 shell settings put global cached_apps_freezer device_default
 ```
+
+Не `settings delete`: незаданное значение образ при следующей загрузке снова
+выключит, а `device_default` он не трогает.
 
 ## Проверить APK, полученный самостоятельно
 

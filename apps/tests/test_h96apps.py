@@ -442,7 +442,7 @@ class TestBoxCommands(TmpDir):
         self.assertEqual((rc, self.state["whitelist"], self.state["settings"]), (0, {h.ALFA}, {}), out)
         rc, out = self.main("tune", "--serial", "box:5555")
         self.assertEqual((rc, self.state["settings"]), (0, {h.FREEZER: "disabled"}), out)
-        self.assertIn(f"settings delete global {h.FREEZER}", out)
+        self.assertIn(f"settings put global {h.FREEZER} device_default", out)
 
     def test_status_reads_and_changes_nothing(self):
         self.state["packages"]["org.example.player"] = (49, "4.9")
