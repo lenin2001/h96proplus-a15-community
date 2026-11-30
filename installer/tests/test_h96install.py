@@ -50,7 +50,8 @@ REAL_BOARD = os.path.join(os.path.dirname(HERE), "boards", "h96proplus-czs32v3.j
 ENV_SIZE = 64 * 1024
 
 # The stock variables the env step relies on, as on the tested unit (shortened; the MAC is a
-# locally administered placeholder). Sorted by name, as the loader's saveenv writes them.
+# locally administered placeholder). The real stock record is NOT sorted by name; the installer
+# keeps whatever order it finds.
 STOCK_ENV = [
     ("boot_part", "boot"),
     ("bootcmd", "run storeboot"),
