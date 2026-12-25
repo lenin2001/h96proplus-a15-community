@@ -1,0 +1,38 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0051] drm/meson: overlay: allow enlarging a video up to 16 times
+
+The video plane refused to enlarge a picture more than 5 times. On a 1080p screen that is
+every video of less than 216 lines (144p, 176x144, 320x180), on a 2160p screen everything
+below 432. The graphics layer cannot show the decoder's buffers on this board, so the sound
+played and the picture stayed black.
+
+The limit is arbitrary: the scaler's phase step has 24 fractional bits, and the vendor's
+driver has no such limit. 16 times covers 144 lines on a 2160-line screen.
+
+Checked on the box with an emulated 1080p display: 128x96, 144x256, 160x120, 176x144,
+256x144, 320x180 and larger ones are all on the video plane, no frame was rejected. How it
+looks on a real television has not been judged yet.
+
+---
+diff --git a/drivers/gpu/drm/meson/meson_overlay.c b/drivers/gpu/drm/meson/meson_overlay.c
+index 783572b16..879867eec 100644
+--- a/drivers/gpu/drm/meson/meson_overlay.c
++++ b/drivers/gpu/drm/meson/meson_overlay.c
+@@ -181,9 +181,16 @@ static int meson_overlay_atomic_check(struct drm_plane *plane,
+ 	if (IS_ERR(crtc_state))
+ 		return PTR_ERR(crtc_state);
+ 
++	/*
++	 * h96 0051: enlarging was limited to 5 times. On a 1080p screen that refused every
++	 * video below 216 lines (144p, 176x144, 320x180) and the picture stayed black: on
++	 * this board nothing but this plane can show video. The limit is not the scaler's,
++	 * its phase step has 24 fractional bits and the vendor's driver has none; 1/16
++	 * covers 144 lines on a 2160-line screen.
++	 */
+ 	return drm_atomic_helper_check_plane_state(new_plane_state,
+ 						   crtc_state,
+-						   FRAC_16_16(1, 5),
++						   FRAC_16_16(1, 16),
+ 						   FRAC_16_16(5, 1),
+ 						   true, true);
+ }

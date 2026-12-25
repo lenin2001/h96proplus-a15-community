@@ -232,7 +232,9 @@ c2_status_t C2IgbaBlockPool::_fetchGraphicBlock(
     }
     if (__builtin_available(android __ANDROID_API_T__, *)) {
         c2_status_t waitRes = mWaitFence.wait(timeoutNs);
-        ALOGD("h96 igba fetch: waitFence.wait(%lld) = %d (valid %d)",
+        /* h96 (25.12): was ALOGD, one line per video frame: 58 % of the persistent log on the
+         * maintainer's unit, which pushed the evidence of real crashes out in three days. */
+        ALOGV("h96 igba fetch: waitFence.wait(%lld) = %d (valid %d)",
               (long long)timeoutNs, waitRes, (int)mWaitFence.valid());
         switch (waitRes) {
             case C2_CANCELED: {
@@ -270,7 +272,7 @@ c2_status_t C2IgbaBlockPool::_fetchGraphicBlock(
         {
             thread_local int h96acnt = 0;
             if ((h96acnt++ % 64) == 0) {
-                ALOGD("h96 igba allocate: isOk=%d ex=%d serr=%d (cnt=%d)",
+                ALOGV("h96 igba allocate: isOk=%d ex=%d serr=%d (cnt=%d)",
                       (int)status.isOk(), (int)status.getExceptionCode(),
                       (int)status.getServiceSpecificError(), h96acnt);
             }

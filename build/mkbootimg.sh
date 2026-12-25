@@ -29,6 +29,11 @@ case "$PARTS" in blkdevparts=mmcblk[0-9]:*) ;; *) echo "board has no usable kern
 # Command line of the tested eMMC configuration. selinux=permissive: no enforcing policy has been
 # validated for this device (developer preview). serialno marks the boot medium, not the unit.
 CMD="console=ttyAML0,115200 androidboot.hardware=h96proplus androidboot.fstab_suffix=emmc"
+# video=Composite-1:d switches the yellow AV jack off. Without a TV on HDMI at power-on the kernel
+# console otherwise takes that output (720x576i), and when the TV appears later, the display
+# driver refuses every Android frame (-22, two outputs of different sizes on one picture): the
+# screen stays black until the next restart. Android never used the AV jack.
+CMD="$CMD video=Composite-1:d"
 CMD="$CMD androidboot.selinux=permissive androidboot.serialno=h96emmc01 maxcpus=8"
 CMD="$CMD meson_gxbb_wdt.start_at_probe=1 meson_gxbb_wdt.timeout=60 watchdog.open_timeout=0"
 CMD="$CMD firmware_class.path=/vendor/firmware $PARTS"

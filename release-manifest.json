@@ -27,6 +27,8 @@
     "config_sha256": "09821e47c8016dded892829527efd1bf31b74347a54da25af82dada7af0ce215",
     "toolchain_used_for_verification": "aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
     "equality_with_installed_build_112": "verified 2026-10-10: all 30 source files changed by the series, the DTS and the full .config are byte-identical to the #112 build tree; the DTB compiled from the published DTS equals the installed one. The kernel Image is not expected to be bit-identical: the version string carries build user, host and time.",
+    "current_build": "#114 (2026-12-25) = the whole series, steps 1-33. Steps 27-33 (0049-0055) fix memory corruption by the video decoder, a lock-up of the whole box when a HEVC or VP9 video follows an H.264 one, small videos, a leak of video memory and the Ethernet interrupt after deep sleep. Intermediate builds with 0049-0053 and with 0054 ran on the maintainer's unit from memory (kexec), nothing was written to the eMMC; the final #114 with 0055 has not run there yet. STATUS.md lists what was verified",
+    "boot_image_check": "2026-12-25: build/mkbootimg.sh as of commit f83bab4 repacks the kernel and ramdisk of the installed boot image into the same file byte for byte (a7fac157...); since then the command line also carries video=Composite-1:d",
     "dts_file": "dt/meson-gxm-h96proplus.dts",
     "installed_dtb_sha256": "26f81f595d10487f92674e681f9809a763a7aed3d66ba4ff09f6d30205a3ffc9"
   },
@@ -58,25 +60,25 @@
   "third_party_apps": {
     "pins_file": "apps/apps.json",
     "tool": "apps/h96apps.py",
-    "tool_version": "0.3.0",
+    "tool_version": "0.4.0",
     "binaries_included": false,
-    "pinned": "Monet Launcher 1.1.2, SmartTube Beta 32.85, VLC for Android 3.7.1, Aurora Store 4.8.4 (2026-11-27): official URL, size, SHA-256, package, versionCode and signing certificate",
+    "pinned": "Monet Launcher 1.1.10, SmartTube Beta 32.99, VLC for Android 3.7.1, Aurora Store 4.8.5 (2026-12-25): official URL, size, SHA-256, package, versionCode and signing certificate",
     "home_screen": "Monet Launcher is pinned with \"home\": true; install gives it the HOME role and verifies the change (--keep-home skips it). It is not built into the image because its repository publishes no licence; MovieLauncher stays in the image as the fallback",
-    "device_settings": "tune, only when Alfa is installed: deviceidle exemption for com.hd.videoboxalfa and cached_apps_freezer=disabled (system-wide; --keep-freezer skips it), as on the maintainer's unit. Since 2026-11-29 the image itself sets cached_apps_freezer=disabled at boot while the value is unset (apply-max-performance.sh); undo with device_default, not delete",
-    "video_preset": "SmartTube Beta gets the preset 1080p 30fps avc (\"video_preset\": \"1920,1080,30,avc\"), as on the maintainer's unit: install writes field 9 of files/app_prefs/video_player_data through the userdebug su, with SmartTube stopped and owner, mode and SELinux label kept; left alone when the user chose another preset, per-account profiles are on, there is no su, or --keep-video-preset; file layout checked against the SmartTube 32.85 source and the maintainer's journal (2026-09-13)",
+    "device_settings": "tune: the on-screen keyboard also with a USB receiver or keyboard attached (show_ime_with_hard_keyboard=1); when Alfa is installed: deviceidle exemption for com.hd.videoboxalfa and cached_apps_freezer=disabled (system-wide; --keep-freezer skips it), as on the maintainer's unit. The image itself sets the keyboard value once on a fresh /data (since 2026-12-25) and, since 2026-11-29, cached_apps_freezer=disabled at boot while the value is unset (apply-max-performance.sh); undo with device_default, not delete",
+    "video_preset": "SmartTube Beta gets the preset 1080p 60fps avc (\"video_preset\": \"1920,1080,60,avc\"), as on the maintainer's unit: install writes field 9 of files/app_prefs/video_player_data through the userdebug su, with SmartTube stopped and owner, mode and SELinux label kept; left alone when the user chose another preset, per-account profiles are on, there is no su, or --keep-video-preset; file layout checked against the SmartTube 32.85 source and the live file of 32.99 on the maintainer's unit (2026-12-25)",
     "read_only_check": "python3 apps/h96apps.py status --serial <box>:5555",
-    "tested": "30 host tests, install/tune/status against a simulated adb box; check and fetch against the official channels on 2026-11-27",
-    "hardware": "these versions and commands not tested on the device; the maintainer's unit runs Monet 1.0.76 from its own image (REFERENCE-UNIT.md)"
+    "tested": "31 host tests, install/tune/status against a simulated adb box; check and fetch against the official channels on 2026-12-25",
+    "hardware": "status, the keyboard setting and SmartTube 32.99 checked on the maintainer's unit on 2026-12-25 (its installed SmartTube file equals the pinned one); install and the other pinned versions not tested there: it runs Monet 1.0.76 from its own image (REFERENCE-UNIT.md)"
   },
   "reference_unit": {
     "inventory": "REFERENCE-UNIT.md",
-    "source": "the maintainer's flash journal, 2026-08-31..2026-09-26; nothing written to the unit after 2026-09-26; live check on 2026-11-27 not possible (adb did not answer)",
+    "source": "the maintainer's flash journal, 2026-08-31..2026-09-26; checked against the live unit on 2026-12-25: hashes of boot, system and both DTB records, the env values, apps and settings (not the vendor hash)",
     "boot": "boot111r-gz-bd.img, kernel build #112, sha256 a7fac157d8f470abc5d3d5fc6652ab8badfad6875550bba936a6c2355e1b2114",
     "vendor": "vendor-graft9.img, sha256 35a65eda346dc08505774538dcf1174a52d5f7069d61b731c82ef504d61d8492 (grafted, not a clean build)",
     "system": "system-graft5.img, 926183424 bytes, sha256 e0c398e222483c653ca8b1724697edaa4cf2b51c1b87f69831470c2ab59c7de8 (grafted onto a private base that contains five non-working Google packages; not reproduced by the public build)",
     "dtb": "26f81f595d10487f92674e681f9809a763a7aed3d66ba4ff09f6d30205a3ffc9 in both reserved records",
     "images_published": false,
-    "public_build_matches": "kernel tree and DTB; the two U-Boot env values (set by the installer since 2026-11-29, untested on hardware); boot animation in /system/media (since 2026-11-29, tools/bootanim); POWER long press nothing, LeanbackIME and cached_apps_freezer=disabled as image defaults; Monet as home screen and SmartTube's video preset 1080p 30fps avc through apps/h96apps.py install",
+    "public_build_matches": "kernel tree and DTB; the two U-Boot env values (set by the installer since 2026-11-29, untested on hardware); boot animation in /system/media (since 2026-11-29, tools/bootanim); POWER long press nothing, LeanbackIME and cached_apps_freezer=disabled as image defaults; Monet as home screen and SmartTube's video preset 1080p 60fps avc through apps/h96apps.py install",
     "public_build_differs": "vendor and system are clean builds, not grafts; no Google packages; Monet in /data instead of /system/app, MovieLauncher kept as fallback; ADB requires the computer's key; env written from Linux rather than by saveenv, so without the loader's runtime variables; accounts, Alfa's player choice and the screen size are never carried over (the screen size stays manual and defaults to 100 %: screen_size_percent unset, set by neither the image nor the tools, owner's decision 2026-11-30)"
   },
   "data_policy": {

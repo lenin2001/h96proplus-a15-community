@@ -129,11 +129,23 @@ log "таймаут сторожа Android: 300 с"
 # всплывает, но пультом в её клавиши НЕ зайти — курсора/тача нет (05.09.2026).
 # Действует на чистом /data; переживает откат дерева. Имя сервиса сверено:
 # com.android.inputmethod.leanback/.service.LeanbackImeService (НЕ .ime.).
+#
+# Только один раз, на чистом /data: метка h96_ime_default_set. Раньше блок выполнялся при
+# каждой загрузке и стирал бы выбор пользователя вместе со списком языков (в LeanbackIME
+# нет русских букв; на приставке сопровождающего выбрана LatinIME с русской раскладкой).
+#
+# show_ime_with_hard_keyboard: USB-приёмник пульта или мыши объявляет себя настоящей
+# клавиатурой, и Android прячет экранную. 25.12.2026 из-за этого в поиске SmartTube
+# её не было совсем.
 LBIME=com.android.inputmethod.leanback/.service.LeanbackImeService
-if pm list packages 2>/dev/null | grep -q com.android.inputmethod.leanback; then
-    settings put secure enabled_input_methods "com.android.inputmethod.latin/.LatinIME:$LBIME"
-    settings put secure default_input_method "$LBIME"
-    log "клавиатура по умолчанию: LeanbackIME"
+if [ "$(settings get secure h96_ime_default_set 2>/dev/null)" = "null" ]; then
+    settings put secure show_ime_with_hard_keyboard 1
+    if pm list packages 2>/dev/null | grep -q com.android.inputmethod.leanback; then
+        settings put secure enabled_input_methods "com.android.inputmethod.latin/.LatinIME:$LBIME"
+        settings put secure default_input_method "$LBIME"
+    fi
+    settings put secure h96_ime_default_set 1
+    log "клавиатура: LeanbackIME, экранная видна и при USB-приёмнике (один раз, дальше выбирает владелец)"
 fi
 
 # ---------------------------------------------------------------- заморозка кэшированных приложений

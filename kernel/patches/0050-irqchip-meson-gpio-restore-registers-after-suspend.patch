@@ -1,0 +1,97 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0050] irqchip/meson-gpio: restore the registers after deep sleep
+
+Deep sleep hands the SoC to the vendor's firmware (BL301), and nothing wrote the four
+registers of the GPIO interrupt mux back afterwards. The Ethernet PHY of this box uses one
+of these lines. 12-13 seconds after a wake-up the kernel reported "irq 39: nobody cared" and
+switched the PHY's interrupt off, so that a pulled or replugged network cable went
+unnoticed until the next restart. The logs show it after both deep sleeps of 22 and 23.12.
+
+The registers are saved in the last step before the sleep and compared right after it. What
+differs is written back and named in the kernel log ("register ... changed in suspend").
+
+Not verified on the box yet.
+
+---
+diff --git a/drivers/irqchip/irq-meson-gpio.c b/drivers/irqchip/irq-meson-gpio.c
+index 74a376ef4..a7a552177 100644
+--- a/drivers/irqchip/irq-meson-gpio.c
++++ b/drivers/irqchip/irq-meson-gpio.c
+@@ -15,6 +15,7 @@
+ #include <linux/irqchip.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
++#include <linux/syscore_ops.h>
+ 
+ #define MAX_NUM_CHANNEL 64
+ #define MAX_INPUT_MUX 256
+@@ -582,6 +583,55 @@ static int meson_gpio_irq_parse_dt(struct device_node *node, struct meson_gpio_i
+ 	return 0;
+ }
+ 
++/*
++ * h96 0050: deep sleep hands the SoC to the vendor's firmware, which does not keep these
++ * registers. Nothing wrote them back: the line stayed routed to another pin and polarity,
++ * its level interrupt fired for ever, phylib answered "not mine" 100000 times and the core
++ * disabled the Ethernet PHY interrupt 12-13 s after a wake-up.
++ */
++#define MESON_GPIO_IRQ_NR_REGS	4
++
++static struct {
++	struct meson_gpio_irq_controller *ctl;
++	u32 regs[MESON_GPIO_IRQ_NR_REGS];
++} meson_gpio_irq_pm;
++
++static int meson_gpio_irq_syscore_suspend(void *data)
++{
++	int i;
++
++	for (i = 0; i < MESON_GPIO_IRQ_NR_REGS; i++)
++		meson_gpio_irq_pm.regs[i] =
++			readl_relaxed(meson_gpio_irq_pm.ctl->base + i * 4);
++
++	return 0;
++}
++
++static void meson_gpio_irq_syscore_resume(void *data)
++{
++	int i;
++
++	for (i = 0; i < MESON_GPIO_IRQ_NR_REGS; i++) {
++		u32 now = readl_relaxed(meson_gpio_irq_pm.ctl->base + i * 4);
++
++		if (now == meson_gpio_irq_pm.regs[i])
++			continue;
++		pr_info("register %#x changed in suspend: %08x -> %08x, restored\n",
++			i * 4, meson_gpio_irq_pm.regs[i], now);
++		writel_relaxed(meson_gpio_irq_pm.regs[i],
++			       meson_gpio_irq_pm.ctl->base + i * 4);
++	}
++}
++
++static const struct syscore_ops meson_gpio_irq_syscore_ops = {
++	.suspend = meson_gpio_irq_syscore_suspend,
++	.resume = meson_gpio_irq_syscore_resume,
++};
++
++static struct syscore meson_gpio_irq_syscore = {
++	.ops = &meson_gpio_irq_syscore_ops,
++};
++
+ static int meson_gpio_irq_probe(struct platform_device *pdev, struct device_node *parent)
+ {
+ 	struct device_node *node = pdev->dev.of_node;
+@@ -630,6 +680,13 @@ static int meson_gpio_irq_probe(struct platform_device *pdev, struct device_node
+ 	pr_info("%d to %d gpio interrupt mux initialized\n",
+ 		ctl->params->nr_hwirq, ctl->params->nr_channels);
+ 
++	/* one controller of the four-register layout (GXBB/GXL/GXM) */
++	if (ctl->params->ops.gpio_irq_sel_pin == meson8_gpio_irq_sel_pin &&
++	    !meson_gpio_irq_pm.ctl) {
++		meson_gpio_irq_pm.ctl = ctl;
++		register_syscore(&meson_gpio_irq_syscore);
++	}
++
+ 	return 0;
+ 
+ free_channel_irqs:

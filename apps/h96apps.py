@@ -14,9 +14,10 @@ certificate it is signed with. This tool keeps those pins honest:
                             pinned launcher ("home": true) the home screen and give SmartTube the
                             pinned video preset ("video_preset") unless you chose one yourself
   tune --serial S [--keep-freezer]
-                            settings Alfa's external players need on Android 15
-  status --serial S         read-only: what of this list is on the box, the home screen, SmartTube's
-                            video preset, Alfa
+                            show the on-screen keyboard even while a USB receiver is plugged in;
+                            the settings Alfa's external players need on Android 15
+  status --serial S         read-only: what of this list is on the box, the home screen, the
+                            keyboard, SmartTube's video preset, Alfa
 
 Standard library only, Python 3.8+, Linux, macOS or Windows.
 Exit status: 0 ok, 2 usage, 3 refused, 4 network or adb error, 5 verification failed.
@@ -38,7 +39,7 @@ import urllib.error
 import urllib.request
 import zipfile
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PINS = os.path.join(HERE, "apps.json")
 USER_AGENT = f"h96apps/{VERSION} (+https://github.com/lenin2001/h96proplus-a15-community)"
@@ -823,13 +824,24 @@ def set_video_preset(box, app):
 
 ALFA = "com.hd.videoboxalfa"
 FREEZER = "cached_apps_freezer"
+# The receiver of a wireless remote or mouse introduces itself as a real keyboard, and with one
+# attached Android hides the on-screen keyboard: nothing to type a search with (box, 25.12.2026).
+SHOW_IME = "show_ime_with_hard_keyboard"
 
 
 def cmd_tune(args):
     box = Adb(args.serial, args.adb)
     box.connect()
+    if box.shell(f"settings get secure {SHOW_IME}", check=False).strip() == "1":
+        print("keyboard: the on-screen keyboard is already shown with a USB keyboard or receiver attached")
+    else:
+        box.shell(f"settings put secure {SHOW_IME} 1")
+        if box.shell(f"settings get secure {SHOW_IME}").strip() != "1":
+            raise VerifyFailed(f"{SHOW_IME} did not change")
+        print(f"keyboard: the on-screen keyboard now also shows with a USB keyboard or receiver attached. "
+              f"Undo: adb -s {args.serial} shell settings put secure {SHOW_IME} 0")
     if box.installed_version(ALFA) is None:
-        print(f"{ALFA} is not installed: nothing to tune")
+        print(f"{ALFA} is not installed: nothing else to tune")
         return
     # 1. Android 15 cuts the network of background apps; Alfa's local proxy feeds external players
     #    (VLC, MX) while Alfa is in the background, so it needs the deviceidle exemption.
@@ -883,6 +895,10 @@ def cmd_status(args):
     if home:
         note = " (the pinned launcher)" if holders == [home["package"]] else f" (pinned launcher: {home['package']})"
     print(f"{'home screen':<15} {', '.join(holders) or 'unset'}{note}")
+    ime = box.shell("settings get secure default_input_method", check=False).strip().split("/")[0]
+    shown = box.shell(f"settings get secure {SHOW_IME}", check=False).strip() == "1"
+    print(f"{'keyboard':<15} {ime}, " + ("shown with a USB keyboard or receiver attached too" if shown else
+          "HIDDEN while a USB keyboard or receiver is attached  -> run: h96apps.py tune"))
     st = next((a for a in pins["apps"] if a.get("video_preset")), None)
     if st and box.installed_version(st["package"]) is not None:
         data, why = st_current(box, st)

@@ -1,0 +1,299 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0049] meson-vdec: size CAPTURE buffers for what the hardware writes
+
+The decoder writes whole macroblock rows, ALIGN(width, 32) bytes apart. The buffer
+size was ALIGN(width * height, 64 KiB): enough for 1920x1080 and 1280x720 only by the
+luck of the rounding. About one size in five was too small, for example 1384x1080,
+1920x818, 1800x1080 and 1620x1080, and there is no IOMMU. Every decoded frame then
+overwrote memory that belonged to somebody else.
+
+Measured on the box (25.12.2026, raw V4L2 test, buffers filled with a pattern):
+1384x1080 writes luma up to byte 1531888 and chroma up to 765936; the old buffers held
+1507328 and 753664, so 24560 + 12272 bytes per frame went astray. 1920x818 the same.
+
+What it looked like: on 27.11 SmartTube died twice while playing a 1384x1080 video, with
+picture data where pointers should be (0x1c1c1c1c1c1c1b1b, 0x15191814141a1715). On 07.12
+system_server, surfaceflinger (0x7384728472847284: flat NV12 chroma) and wpa_supplicant
+died within four minutes. The unexplained SmartTube crash of 13.09 (0x8981898189818981)
+carries the same mark. The bug is in upstream Linux since the driver was merged.
+
+Also closed, because every one of them ends in the same stray writes:
+- equal width and height do not prove that the buffers match: a flush between a
+  resolution change and the client's reallocation restarted decoding into the old,
+  smaller buffers. The sizes of the buffers are compared now, and the client gets
+  another SOURCE_CHANGE;
+- a client format smaller than the stream is refused at STREAMON;
+- streams beyond the supported size are refused instead of being clamped on paper;
+- H.264 and HEVC pictures with a crop of 32 lines or more keep their coded size (the HEVC
+  half was added after the test below).
+
+Checked on the box: the same streams now stay inside their buffers, and 52 clips of 52
+(H.264, HEVC, VP9, from 128x96 to 1920x1080, upright ones too) match ffmpeg bit for bit on
+every plane.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_h264.c b/drivers/staging/media/meson/vdec/codec_h264.c
+index 7ae9e5dac..b0a1646d0 100644
+--- a/drivers/staging/media/meson/vdec/codec_h264.c
++++ b/drivers/staging/media/meson/vdec/codec_h264.c
+@@ -288,9 +288,12 @@ static void codec_h264_resume(struct amvdec_session *sess)
+ 	struct codec_h264 *h264 = sess->priv;
+ 	u32 mb_width, mb_height, mb_total;
+ 
+-	amvdec_set_canvases(sess,
+-			    (u32[]){ ANC0_CANVAS_ADDR, 0 },
+-			    (u32[]){ 24, 0 });
++	if (amvdec_set_canvases(sess,
++				(u32[]){ ANC0_CANVAS_ADDR, 0 },
++				(u32[]){ 24, 0 })) {
++		amvdec_abort(sess);
++		return;
++	}
+ 
+ 	dev_dbg(core->dev, "max_refs = %u; actual_dpb_size = %u\n",
+ 		h264->max_refs, sess->num_dst_bufs);
+@@ -358,6 +361,16 @@ static void codec_h264_src_change(struct amvdec_session *sess)
+ 	frame_width = h264->mb_width * 16 - crop_right;
+ 	frame_height = h264->mb_height * 16 - crop_bottom;
+ 
++	/*
++	 * h96 0049: the hardware writes all macroblocks, cropped ones too. When the
++	 * crop is so large that the 32-aligned picture no longer covers them, use
++	 * the coded size: a few padding lines instead of writes past the buffer.
++	 */
++	if (ALIGN(frame_width, 32) < h264->mb_width * 16)
++		frame_width = h264->mb_width * 16;
++	if (ALIGN(frame_height, 32) < h264->mb_height * 16)
++		frame_height = h264->mb_height * 16;
++
+ 	dev_dbg(core->dev, "frame: %ux%u; crop: %u %u\n",
+ 		frame_width, frame_height, crop_right, crop_bottom);
+ 
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc.c b/drivers/staging/media/meson/vdec/codec_hevc.c
+index e31c5833a..6c52fd3f9 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -1435,6 +1435,15 @@ static int codec_hevc_process_rpm(struct codec_hevc *hevc)
+ 			       param->p.conf_win_bottom_offset);
+ 	}
+ 
++	/*
++	 * h96 0049: the hardware writes the whole coded picture. Report that size
++	 * when the window is so small that the buffers would not hold it.
++	 */
++	if (ALIGN(dst_width, 32) < hevc->width)
++		dst_width = hevc->width;
++	if (ALIGN(dst_height, 32) < hevc->height)
++		dst_height = hevc->height;
++
+ 	if (dst_width != hevc->dst_width ||
+ 	    dst_height != hevc->dst_height ||
+ 	    lcu_size != hevc->lcu_size ||
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index 98d1f9676..04b186c4c 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -42,9 +42,17 @@ struct dummy_buf {
+ /* 16 MiB for parsed bitstream swap exchange */
+ #define SIZE_VIFIFO SZ_16M
+ 
++/*
++ * h96 0049: the size must follow what the hardware writes, not the visible
++ * picture. Lines are ALIGN(width, 32) bytes apart (see the canvases and
++ * bytesperline) and whole macroblock/LCU rows are written. ALIGN(width * height)
++ * only covered that by the luck of the 64 KiB rounding: 1920x1080 fits, but
++ * 1384x1080 or 1920x818 ran 24 KiB of luma and 12 KiB of chroma past the end of
++ * every buffer, on every frame, into memory owned by somebody else.
++ */
+ static u32 get_output_size(u32 width, u32 height)
+ {
+-	return ALIGN(width * height, SZ_64K);
++	return ALIGN(ALIGN(width, 32) * ALIGN(height, 64), SZ_64K);
+ }
+ 
+ u32 amvdec_get_output_size(struct amvdec_session *sess)
+@@ -713,6 +721,15 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	if (sess->status == STATUS_NEEDS_RESUME &&
+ 	    q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+ 	    sess->changed_format) {
++		if (!amvdec_capture_queue_fits(sess)) {
++			dev_err(core->dev,
++				"h96: CAPTURE buffers for %ux%u do not fit the %ux%u stream\n",
++				sess->width, sess->height,
++				sess->stream_width, sess->stream_height);
++			ret = -EINVAL;
++			goto bufs_done;
++		}
++
+ 		/*
+ 		 * 01.09.2026: eto "legkij" put' vozobnovleniya posle peremotki -
+ 		 * teardown ne vypolnyaetsya, poetomu flagi konca potoka nuzhno
+@@ -765,6 +782,8 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	sess->keyframe_found = 0;
+ 	sess->last_offset = 0;
+ 	sess->wrap_count = 0;
++	sess->stream_width = 0;
++	sess->stream_height = 0;
+ 	sess->pixelaspect.numerator = 1;
+ 	sess->pixelaspect.denominator = 1;
+ 	atomic_set(&sess->esparser_queued_bufs, 0);
+diff --git a/drivers/staging/media/meson/vdec/vdec.h b/drivers/staging/media/meson/vdec/vdec.h
+index 3615b8ae9..ceee080cd 100644
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -243,6 +243,8 @@ enum amvdec_status {
+  *		 or empty buffer
+  * @keyframe_found: flag set once a keyframe has been parsed
+  * @num_dst_bufs: number of destination buffers
++ * @stream_width: width of the pictures the hardware is going to write
++ * @stream_height: height of the pictures the hardware is going to write
+  * @changed_format: the format changed
+  * @canvas_alloc: array of all the canvas IDs allocated
+  * @canvas_num: number of canvas IDs allocated
+@@ -329,6 +331,9 @@ struct amvdec_session {
+ 	unsigned int stopping; /* h96: teardown идёт, кормилку не перевзводить */
+ 	unsigned int keyframe_found;
+ 	unsigned int num_dst_bufs;
++	/* h96 0049: size reported by the firmware, 0 until it parsed the stream */
++	u32 stream_width;
++	u32 stream_height;
+ 	unsigned int changed_format;
+ 
+ 	u8 canvas_alloc[MAX_CANVAS];
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index eb4ca1315..b34814bdb 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -242,6 +242,49 @@ static int set_canvas_nv12m(struct amvdec_session *sess,
+ 	return 0;
+ }
+ 
++/*
++ * h96 0049: does a whole frame of the session's current size fit into this buffer?
++ * sess->width/height follow the stream and S_FMT; buffers allocated before that keep
++ * their old size, and nothing else compares the two before the addresses reach the
++ * decoder, which writes without an IOMMU.
++ */
++static bool amvdec_capture_buf_fits(struct amvdec_session *sess,
++				    struct vb2_buffer *vb)
++{
++	unsigned long luma = (unsigned long)ALIGN(sess->width, 32) *
++			     ALIGN(sess->height, 32);
++
++	/* the client's S_FMT may be smaller than what the stream needs */
++	if (sess->stream_width > ALIGN(sess->width, 32) ||
++	    sess->stream_height > ALIGN(sess->height, 32))
++		return false;
++	if (vb2_plane_size(vb, 0) < luma)
++		return false;
++	if (sess->pixfmt_cap == V4L2_PIX_FMT_YUV420M)
++		return vb2_plane_size(vb, 1) >= luma / 4 &&
++		       vb2_plane_size(vb, 2) >= luma / 4;
++
++	return vb2_plane_size(vb, 1) >= luma / 2;
++}
++
++/* Buffers that were never queued (imported ones) have no memory yet: skipped */
++bool amvdec_capture_queue_fits(struct amvdec_session *sess)
++{
++	struct vb2_queue *q = &sess->m2m_ctx->cap_q_ctx.q;
++	unsigned int i;
++
++	for (i = 0; i < sess->num_dst_bufs; ++i) {
++		struct vb2_buffer *vb = vb2_get_buffer(q, i);
++
++		if (vb && vb2_plane_cookie(vb, 0) &&
++		    !amvdec_capture_buf_fits(sess, vb))
++			return false;
++	}
++
++	return true;
++}
++EXPORT_SYMBOL_GPL(amvdec_capture_queue_fits);
++
+ int amvdec_set_canvases(struct amvdec_session *sess,
+ 			u32 reg_base[], u32 reg_num[])
+ {
+@@ -299,6 +342,14 @@ int amvdec_set_canvases(struct amvdec_session *sess,
+ 		reg_cur = reg_base[reg_base_cur] + reg_num_cur * 4;
+ 
+ 		if (vb && vb2_plane_cookie(vb, 0)) {
++			if (!amvdec_capture_buf_fits(sess, vb)) {
++				dev_err(sess->core->dev,
++					"h96: CAPTURE buffer %u (%lu+%lu bytes) is too small for %ux%u, not decoding into it\n",
++					i, vb2_plane_size(vb, 0),
++					vb2_plane_size(vb, 1),
++					sess->width, sess->height);
++				return -ENOSPC;
++			}
+ 			prog = vb;
+ 			last_valid = vb;
+ 		} else {
+@@ -369,6 +420,8 @@ int amvdec_reprogram_canvas_slot(struct amvdec_session *sess,
+ 	/* dma_addr validen tolko esli dmabuf primaplen (prepare/queue) */
+ 	if (!vb2_plane_cookie(vb, 0))
+ 		return -EINVAL;
++	if (!amvdec_capture_buf_fits(sess, vb))
++		return -ENOSPC;
+ 
+ 	/* ta zhe adresnaya arifmetika, chto v set_canvas_nv12m */
+ 	y  = vb2_dma_contig_plane_dma_addr(vb, 0);
+@@ -784,6 +837,22 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 		.type = V4L2_EVENT_SOURCE_CHANGE,
+ 		.u.src_change.changes = V4L2_EVENT_SRC_CH_RESOLUTION };
+ 
++	/*
++	 * h96 0049: TRY_FMT would clamp the format to these limits, not the hardware
++	 * its pictures.
++	 */
++	if (width > sess->fmt_out->max_width ||
++	    height > sess->fmt_out->max_height) {
++		dev_err(sess->core->dev,
++			"h96: the stream is %ux%u, more than the supported %ux%u\n",
++			width, height, sess->fmt_out->max_width,
++			sess->fmt_out->max_height);
++		amvdec_abort(sess);
++		return;
++	}
++
++	sess->stream_width = width;
++	sess->stream_height = height;
+ 	v4l2_ctrl_s_ctrl(sess->ctrl_min_buf_capture, dpb_size);
+ 
+ 	sess->bitdepth = bitdepth;
+@@ -795,7 +864,13 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 	if (sess->streamon_cap &&
+ 	    sess->width == width &&
+ 	    sess->height == height &&
+-	    dpb_size <= sess->num_dst_bufs) {
++	    dpb_size <= sess->num_dst_bufs &&
++	    /*
++	     * h96 0049: equal sizes do not mean the buffers match them. A flush
++	     * between a resolution change and the client's reallocation restarts
++	     * the stream with the new size here and the old, smaller buffers.
++	     */
++	    amvdec_capture_queue_fits(sess)) {
+ 		sess->fmt_out->codec_ops->resume(sess);
+ 		/*
+ 		 * h96 04.09.2026: geometriya NE izmenilas' i CAPTURE-ochered'
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.h b/drivers/staging/media/meson/vdec/vdec_helpers.h
+index f3a6c7879..38c4af71e 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -18,6 +18,16 @@
+  */
+ int amvdec_set_canvases(struct amvdec_session *sess,
+ 			u32 reg_base[], u32 reg_num[]);
++
++/**
++ * amvdec_capture_queue_fits() - Can the hardware write its pictures into the queue?
++ *
++ * @sess: current session
++ *
++ * There is no IOMMU: a picture larger than its buffer lands in memory that belongs to
++ * somebody else. Must be checked before every (re)start of the decoding.
++ */
++bool amvdec_capture_queue_fits(struct amvdec_session *sess);
+ /*
+  * h96: pereprogrammirovat kanvas ODNOGO CAPTURE-bufera v ego slot
+  * (reg_base + vb->index*4), PEREISPOLZUYA uzhe vydelennye slotu canvas ID

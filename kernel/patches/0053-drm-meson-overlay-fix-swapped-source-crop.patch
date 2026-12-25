@@ -1,0 +1,42 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0053] drm/meson: overlay: fix the swapped source crop
+
+meson_overlay_setup_scaler_params() added the left crop to the line range and the top crop
+to the column range. With a cropped source, which is what a player's "zoom" or "fill" mode
+produces, the picture moved sideways instead of up, and the hardware read past the end of
+the lines. Without a crop both values are 0, so ordinary playback is not affected.
+
+Found by reading the code. Not checked on a screen yet.
+
+---
+diff --git a/drivers/gpu/drm/meson/meson_overlay.c b/drivers/gpu/drm/meson/meson_overlay.c
+index 879867eec..70fbea346 100644
+--- a/drivers/gpu/drm/meson/meson_overlay.c
++++ b/drivers/gpu/drm/meson/meson_overlay.c
+@@ -317,8 +317,13 @@ static void meson_overlay_setup_scaler_params(struct meson_drm *priv,
+ 	temp = vd_start_lines + (temp_height * ratio_y >> 18);
+ 	vd_end_lines = (temp <= (h_in - 1)) ? temp : (h_in - 1);
+ 
+-	vd_start_lines += crop_left;
+-	vd_end_lines += crop_left;
++	/*
++	 * h96 0053: vd_* are lines and hd_* are columns, but each got the other one's crop.
++	 * With a cropped source (a player's "zoom" or "fill" mode) the picture was shifted
++	 * sideways instead of up and read past the end of its lines.
++	 */
++	vd_start_lines += crop_top;
++	vd_end_lines += crop_top;
+ 
+ 	/*
+ 	 * TOFIX: Input frames are handled and scaled like progressive frames,
+@@ -376,8 +381,8 @@ static void meson_overlay_setup_scaler_params(struct meson_drm *priv,
+ 	hsc_endp = min_t(int, end, min_t(int, crtc_width - 1,
+ 					 video_left + video_width - 1));
+ 
+-	hd_start_lines += crop_top;
+-	hd_end_lines += crop_top;
++	hd_start_lines += crop_left;
++	hd_end_lines += crop_left;
+ 
+ 	DRM_DEBUG("hsc startp %d endp %d start_lines %d end_lines %d\n",
+ 		 hsc_startp, hsc_endp, hd_start_lines, hd_end_lines);

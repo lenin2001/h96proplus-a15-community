@@ -1,0 +1,59 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0052] meson-vdec: report pictures below 256x144 as they are
+
+The format's lower limit of 256x144 was applied silently to the size of the stream too.
+A vertical 144x256 video was announced as 256x256 and 176x144 as 256x144: wrong
+proportions, and the part of the buffer that nobody writes shown as green.
+
+A VP9 stream of exactly 256x144 (YouTube's 144p) did not play at all. It equalled the
+client's provisional 256x144 queue, whose 16 buffers are also enough for VP9, so the
+driver went on without a SOURCE_CHANGE event, and Codec2 waited for it for ever.
+
+Checked on the box against ffmpeg, all planes of every frame: 128x96, 144x256, 160x120,
+176x144, 192x144 (H.264) and 144x256, 176x144, 256x144 (VP9) are exact now. On kernel
+#112 the first ones came out in the wrong size and VP9 256x144 gave 0 frames.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index 04b186c4c..5069e0477 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -39,6 +39,14 @@ struct dummy_buf {
+ 	struct list_head list;
+ };
+ 
++/*
++ * h96 0052: the smallest size a format may have. It was 256x144, applied silently to the
++ * stream's own size too: 144x256 was announced as 256x256 (a third of the picture green and
++ * the proportions wrong), 176x144 as 256x144. And a VP9 stream of exactly 256x144 matched
++ * the client's provisional buffers, so it never got the SOURCE_CHANGE event it waits for.
++ */
++#define VDEC_MIN_SIZE	16
++
+ /* 16 MiB for parsed bitstream swap exchange */
+ #define SIZE_VIFIFO SZ_16M
+ 
+@@ -1038,8 +1046,8 @@ vdec_try_fmt_common(struct amvdec_session *sess, u32 size,
+ 		return NULL;
+ 	}
+ 
+-	pixmp->width  = clamp(pixmp->width,  (u32)256, fmt_out->max_width);
+-	pixmp->height = clamp(pixmp->height, (u32)144, fmt_out->max_height);
++	pixmp->width  = clamp(pixmp->width,  (u32)VDEC_MIN_SIZE, fmt_out->max_width);
++	pixmp->height = clamp(pixmp->height, (u32)VDEC_MIN_SIZE, fmt_out->max_height);
+ 	output_size = get_output_size(pixmp->width, pixmp->height);
+ 
+ 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+@@ -1218,10 +1226,10 @@ static int vdec_enum_framesizes(struct file *file, void *fh,
+ 
+ 	fsize->type = V4L2_FRMSIZE_TYPE_CONTINUOUS;
+ 
+-	fsize->stepwise.min_width = 256;
++	fsize->stepwise.min_width = VDEC_MIN_SIZE;
+ 	fsize->stepwise.max_width = fmt->max_width;
+ 	fsize->stepwise.step_width = 1;
+-	fsize->stepwise.min_height = 144;
++	fsize->stepwise.min_height = VDEC_MIN_SIZE;
+ 	fsize->stepwise.max_height = fmt->max_height;
+ 	fsize->stepwise.step_height = 1;
+ 

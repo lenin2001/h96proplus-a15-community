@@ -428,6 +428,11 @@ def box_answer(state, args):
             (state["whitelist"].add if w[3][0] == "+" else state["whitelist"].discard)(w[3][1:])
             return 0, "Added: " + w[3][1:]
         return 0, "\n".join(f"user,{p},10123" for p in sorted(state["whitelist"]))
+    if w[:3] == ["settings", "put", "secure"]:
+        state.setdefault("secure", {})[w[3]] = w[4]
+        return 0, ""
+    if w[:3] == ["settings", "get", "secure"]:
+        return 0, state.get("secure", {}).get(w[3], "null")
     if w[:3] == ["settings", "put", "global"]:
         state["settings"][w[3]] = w[4]
         return 0, ""
@@ -504,6 +509,9 @@ class TestBoxCommands(TmpDir):
         self.assertEqual(rc, 0, out)
         self.assertIn("not installed", out)
         self.assertEqual((self.state["whitelist"], self.state["settings"]), (set(), {}))
+        self.assertEqual(self.state["secure"], {h.SHOW_IME: "1"})          # the keyboard needs no Alfa
+        self.assertIn(f"settings put secure {h.SHOW_IME} 0", out)            # the undo command
+        self.assertIn("already shown", self.main("tune", "--serial", "box:5555")[1])
         self.state["packages"][h.ALFA] = (20260809, "1.5.0")
         rc, out = self.main("tune", "--serial", "box:5555", "--keep-freezer")
         self.assertEqual((rc, self.state["whitelist"], self.state["settings"]), (0, {h.ALFA}, {}), out)
@@ -581,6 +589,14 @@ class TestBoxCommands(TmpDir):
         rc, out = self.main("install", "--serial", "box:5555", "--dir", self.apks)
         self.assertEqual((rc, self.state["files"][self.ST_FILE]), (3, odd), out)
 
+    def test_status_warns_about_a_hidden_keyboard(self):
+        self.state["secure"] = {"default_input_method": "com.android.inputmethod.latin/.LatinIME", h.SHOW_IME: "0"}
+        rc, out = self.main("status", "--serial", "box:5555")
+        self.assertIn("keyboard        com.android.inputmethod.latin, HIDDEN while a USB keyboard", out)
+        self.state["secure"][h.SHOW_IME] = "1"
+        rc, out = self.main("status", "--serial", "box:5555")
+        self.assertIn("keyboard        com.android.inputmethod.latin, shown with a USB keyboard", out)
+
     def test_status_shows_the_video_preset_read_only(self):
         self.state["packages"][h.SMARTTUBE] = (2475, "32.85")
         rc, out = self.main("status", "--serial", "box:5555")
@@ -646,9 +662,9 @@ class TestCommittedPins(unittest.TestCase):
             self.assertTrue(a["file"].endswith(".apk") and a["url"].endswith("/" + a["file"]), a["id"])
         self.assertNotIn("org.smarttube.stable", [a["package"] for a in pins["apps"]])
         self.assertEqual([a["package"] for a in pins["apps"] if a.get("home")], ["com.klevico.monet"])
-        # the maintainer's choice in SmartTube: 1080p 30fps avc
+        # the maintainer's choice in SmartTube, read from the box on 2026-12-25: 1080p 60fps avc
         self.assertEqual([(a["package"], a["video_preset"]) for a in pins["apps"] if a.get("video_preset")],
-                         [(h.SMARTTUBE, "1920,1080,30,avc")])
+                         [(h.SMARTTUBE, "1920,1080,60,avc")])
 
 
 if __name__ == "__main__":

@@ -1,0 +1,205 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0055] meson-vdec: free the per-size buffers on a resolution change
+
+An adaptive stream changes its resolution without closing the decoder. The driver then
+allocated the buffers that depend on the size once more and forgot the old ones:
+
+- H.264: the motion vectors of the reference frames, 4 to 12 MiB for each change. Measured
+  on the box: 138 MiB of the video memory (CMA) gone after 14 s of a stream that switches
+  between three sizes, and only a restart brought them back;
+- HEVC and VP9 with 10 bits: the compressed reference frames, 4 MiB for each buffer at
+  1080p. They were also freed with the size of the current picture instead of their own:
+  after a change to a larger one somebody else's memory went with them.
+
+Two more mistakes in the same place:
+- 10 bits: the reference frames were allocated only for the buffers queued at that moment.
+  Codec2 queues the rest later, and the hardware got address 0 for them;
+- all formats: frames drained by the change announced the new size in a buffer of the old
+  one. The kernel corrected that by itself, with a call trace in the log.
+
+10-bit video is not offered to Android on this box (see media_codecs.xml), so only programs
+that use V4L2 directly could run into the 10-bit part.
+
+The leak is measured, the patch itself is not verified on the box yet.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_h264.c b/drivers/staging/media/meson/vdec/codec_h264.c
+index b0a1646d0..2895d430d 100644
+--- a/drivers/staging/media/meson/vdec/codec_h264.c
++++ b/drivers/staging/media/meson/vdec/codec_h264.c
+@@ -303,6 +303,15 @@ static void codec_h264_resume(struct amvdec_session *sess)
+ 	mb_height = ALIGN(h264->mb_height, 4);
+ 	mb_total = mb_width * mb_height;
+ 
++	/*
++	 * h96 0055: a resolution change inside a session comes through here again.
++	 * The firmware waits for the new addresses now and has no use for the old
++	 * buffer, which nobody would ever free: 4 to 12 MiB lost per change.
++	 */
++	if (h264->ref_vaddr)
++		dma_free_coherent(core->dev, h264->ref_size,
++				  h264->ref_vaddr, h264->ref_paddr);
++
+ 	h264->ref_size = mb_total * MB_MV_SIZE * h264->max_refs;
+ 	h264->ref_vaddr = dma_alloc_coherent(core->dev, h264->ref_size,
+ 					     &h264->ref_paddr, GFP_KERNEL);
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc_common.c b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+index aaa785d75..31c0c114c 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+@@ -202,13 +202,17 @@ static int codec_hevc_alloc_mmu_headers(struct amvdec_session *sess,
+ 					struct codec_hevc_common *comm)
+ {
+ 	struct device *dev = sess->core->dev;
+-	struct v4l2_m2m_buffer *buf;
++	u32 idx, num = min_t(u32, sess->num_dst_bufs, MAX_REF_PIC_NUM);
+ 
+-	v4l2_m2m_for_each_dst_buf(sess->m2m_ctx, buf) {
+-		u32 idx = buf->vb.vb2_buf.index;
++	for (idx = 0; idx < num; ++idx) {
+ 		dma_addr_t paddr;
+-		void *vaddr = dma_alloc_coherent(dev, MMU_COMPRESS_HEADER_SIZE,
+-						 &paddr, GFP_KERNEL);
++		void *vaddr;
++
++		if (comm->mmu_header_vaddr[idx])
++			continue;
++
++		vaddr = dma_alloc_coherent(dev, MMU_COMPRESS_HEADER_SIZE,
++					   &paddr, GFP_KERNEL);
+ 		if (!vaddr) {
+ 			codec_hevc_free_mmu_headers(sess, comm);
+ 			return -ENOMEM;
+@@ -225,20 +229,16 @@ void codec_hevc_free_fbc_buffers(struct amvdec_session *sess,
+ 				 struct codec_hevc_common *comm)
+ {
+ 	struct device *dev = sess->core->dev;
+-	u32 use_mmu;
+-	u32 am21_size;
+ 	int i;
+ 
+-	use_mmu = codec_hevc_use_mmu(sess->core->platform->revision,
+-				     sess->pixfmt_cap,
+-				sess->bitdepth == 10 ? 1 : 0);
+-
+-	am21_size = amvdec_amfbc_size(sess->width, sess->height,
+-				      sess->bitdepth == 10 ? 1 : 0, use_mmu);
+-
++	/*
++	 * h96 0055: with the size they were allocated with. The session's own size
++	 * may be that of the next resolution already; when the picture had grown,
++	 * somebody else's memory was freed together with the buffers.
++	 */
+ 	for (i = 0; i < MAX_REF_PIC_NUM; ++i) {
+ 		if (comm->fbc_buffer_vaddr[i]) {
+-			dma_free_coherent(dev, am21_size,
++			dma_free_coherent(dev, comm->fbc_buffer_size,
+ 					  comm->fbc_buffer_vaddr[i],
+ 					  comm->fbc_buffer_paddr[i]);
+ 			comm->fbc_buffer_vaddr[i] = NULL;
+@@ -260,7 +260,7 @@ static int codec_hevc_alloc_fbc_buffers(struct amvdec_session *sess,
+ 					struct codec_hevc_common *comm)
+ {
+ 	struct device *dev = sess->core->dev;
+-	struct v4l2_m2m_buffer *buf;
++	u32 idx, num = min_t(u32, sess->num_dst_bufs, MAX_REF_PIC_NUM);
+ 	u32 use_mmu;
+ 	u32 am21_size;
+ 	const u32 revision = sess->core->platform->revision;
+@@ -273,12 +273,21 @@ static int codec_hevc_alloc_fbc_buffers(struct amvdec_session *sess,
+ 	am21_size = amvdec_amfbc_size(sess->width, sess->height,
+ 				      is_10bit, use_mmu);
+ 
+-	v4l2_m2m_for_each_dst_buf(sess->m2m_ctx, buf) {
+-		u32 idx = buf->vb.vb2_buf.index;
++	comm->fbc_buffer_size = am21_size;
++
++	/*
++	 * h96 0055: for every index, not only for the buffers that are queued right
++	 * now. Codec2 queues the rest later, and the hardware got address 0 for
++	 * them: it would have decoded into the first megabytes of the memory.
++	 */
++	for (idx = 0; idx < num; ++idx) {
+ 		dma_addr_t paddr;
++		void *vaddr;
++
++		if (comm->fbc_buffer_vaddr[idx])
++			continue;
+ 
+-		void *vaddr = dma_alloc_coherent(dev, am21_size, &paddr,
+-						 GFP_KERNEL);
++		vaddr = dma_alloc_coherent(dev, am21_size, &paddr, GFP_KERNEL);
+ 		if (!vaddr) {
+ 			codec_hevc_free_fbc_buffers(sess, comm);
+ 			return -ENOMEM;
+@@ -308,8 +317,20 @@ int codec_hevc_setup_buffers(struct amvdec_session *sess,
+ 	struct device *dev = core->dev;
+ 	int ret;
+ 
++	/*
++	 * h96 0055: a resolution change inside a session comes through here again.
++	 * The table was simply overwritten, and nobody could free the old buffers
++	 * any more: 4 MiB for each of them at 1080p. Those of the right size stay.
++	 */
++	if (comm->fbc_buffer_size !=
++	    amvdec_amfbc_size(sess->width, sess->height, is_10bit,
++			      codec_hevc_use_mmu(core->platform->revision,
++						 sess->pixfmt_cap, is_10bit)))
++		codec_hevc_free_fbc_buffers(sess, comm);
++
+ 	if (codec_hevc_use_mmu(core->platform->revision,
+-			       sess->pixfmt_cap, is_10bit)) {
++			       sess->pixfmt_cap, is_10bit) &&
++	    !comm->mmu_map_vaddr) {
+ 		comm->mmu_map_vaddr = dma_alloc_coherent(dev, MMU_MAP_SIZE,
+ 							 &comm->mmu_map_paddr,
+ 							 GFP_KERNEL);
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc_common.h b/drivers/staging/media/meson/vdec/codec_hevc_common.h
+index 2925dbca8..8e32a474b 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.h
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.h
+@@ -46,6 +46,7 @@ extern const u16 vdec_hevc_parser_cmd[VDEC_HEVC_PARSER_CMD_LEN];
+ struct codec_hevc_common {
+ 	void      *fbc_buffer_vaddr[MAX_REF_PIC_NUM];
+ 	dma_addr_t fbc_buffer_paddr[MAX_REF_PIC_NUM];
++	u32	   fbc_buffer_size;
+ 
+ 	void      *mmu_header_vaddr[MAX_REF_PIC_NUM];
+ 	dma_addr_t mmu_header_paddr[MAX_REF_PIC_NUM];
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index b34814bdb..f86a6de0d 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -545,6 +545,13 @@ void amvdec_workspace_put(struct amvdec_core *core, void *vaddr, size_t size,
+ }
+ EXPORT_SYMBOL_GPL(amvdec_workspace_put);
+ 
++/* h96 0055: frames drained by a resolution change sit in buffers of the old size */
++static void set_payload(struct vb2_buffer *vb, unsigned int plane, u32 size)
++{
++	vb2_set_plane_payload(vb, plane, min_t(unsigned long, size,
++					       vb2_plane_size(vb, plane)));
++}
++
+ static void dst_buf_done(struct amvdec_session *sess,
+ 			 struct vb2_v4l2_buffer *vbuf,
+ 			 u32 field, u64 timestamp,
+@@ -599,13 +606,13 @@ static void dst_buf_done(struct amvdec_session *sess,
+ 	}
+ 	switch (sess->pixfmt_cap) {
+ 	case V4L2_PIX_FMT_NV12M:
+-		vb2_set_plane_payload(&vbuf->vb2_buf, 0, output_size);
+-		vb2_set_plane_payload(&vbuf->vb2_buf, 1, output_size / 2);
++		set_payload(&vbuf->vb2_buf, 0, output_size);
++		set_payload(&vbuf->vb2_buf, 1, output_size / 2);
+ 		break;
+ 	case V4L2_PIX_FMT_YUV420M:
+-		vb2_set_plane_payload(&vbuf->vb2_buf, 0, output_size);
+-		vb2_set_plane_payload(&vbuf->vb2_buf, 1, output_size / 4);
+-		vb2_set_plane_payload(&vbuf->vb2_buf, 2, output_size / 4);
++		set_payload(&vbuf->vb2_buf, 0, output_size);
++		set_payload(&vbuf->vb2_buf, 1, output_size / 4);
++		set_payload(&vbuf->vb2_buf, 2, output_size / 4);
+ 		break;
+ 	}
+ 

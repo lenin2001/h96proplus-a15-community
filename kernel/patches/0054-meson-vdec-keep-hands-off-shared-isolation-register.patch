@@ -1,0 +1,101 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0054] meson-vdec: keep the hands off the other cores' isolation bits
+
+AO_RTI_GEN_PWR_ISO0 is one register for several power domains: bits 6-7 isolate the core
+that decodes H.264 (VDEC_1), bits 10-11 the one for HEVC and VP9. The VDEC_1 code wrote the
+whole register, 0xc0 to stop and 0 to start, and so removed the isolation of the HEVC core
+while that one had no power. The next HEVC or VP9 video powered it up unisolated, and the
+SoC locked up: no picture, no network, a restart by the watchdog about 30 s later.
+
+The bug is in upstream Linux since the HEVC core was added. It needs an H.264 video before
+the HEVC/VP9 one, for example the animated previews on SmartTube's home screen.
+
+Now each core changes only its own two bits, and both switch their isolation on before
+their power comes up, whatever state was left behind.
+
+Checked on the box on 25.12.2026, interface running, H.264 and HEVC/VP9 clips in turn:
+- without this patch: locked up in 4 runs of 4 within 35 s, among them kernel #112. The
+  last message before the end is the power-up of the HEVC core;
+- with it: 21 clips, then 36 clips with a change of the codec at every step, no lock-up.
+A raw V4L2 test without the interface never locked up, with or without the patch. Whether
+an unisolated power-up is survived depends on what else the memory bus is doing.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/vdec_1.c b/drivers/staging/media/meson/vdec/vdec_1.c
+index a6c86521d..c60e2cabf 100644
+--- a/drivers/staging/media/meson/vdec/vdec_1.c
++++ b/drivers/staging/media/meson/vdec/vdec_1.c
+@@ -20,6 +20,8 @@
+ #define AO_RTI_GEN_PWR_ISO0	0xec
+ 	#define GEN_PWR_VDEC_1 (BIT(3) | BIT(2))
+ 	#define GEN_PWR_VDEC_1_SM1 (BIT(1))
++	/* AO_RTI_GEN_PWR_ISO0 is shared: HCODEC, HEVC and others have bits in it */
++	#define GEN_PWR_ISO_VDEC_1 (BIT(7) | BIT(6))
+ 
+ #define MC_SIZE			(4096 * 4)
+ 
+@@ -156,7 +158,8 @@ static void __vdec_1_stop(struct amvdec_session *sess)
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
+ 				   GEN_PWR_VDEC_1_SM1, GEN_PWR_VDEC_1_SM1);
+ 	else
+-		regmap_write(core->regmap_ao, AO_RTI_GEN_PWR_ISO0, 0xc0);
++		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
++				   GEN_PWR_ISO_VDEC_1, GEN_PWR_ISO_VDEC_1);
+ 	/* power off vdec1 memories */
+ 	amvdec_write_dos(core, DOS_MEM_PD_VDEC, 0xffffffff);
+ 	/* power off vdec1 */
+@@ -195,12 +198,16 @@ static int vdec_1_start(struct amvdec_session *sess)
+ 		return ret;
+ 
+ 	/* Enable power for VDEC_1 */
+-	if (core->platform->revision == VDEC_REVISION_SM1)
++	if (core->platform->revision == VDEC_REVISION_SM1) {
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
+ 				   GEN_PWR_VDEC_1_SM1, 0);
+-	else
++	} else {
++		/* h96 0054: isolated while its power comes up, whatever was left behind */
++		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
++				   GEN_PWR_ISO_VDEC_1, GEN_PWR_ISO_VDEC_1);
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
+ 				   GEN_PWR_VDEC_1, 0);
++	}
+ 	usleep_range(10, 20);
+ 
+ 	/* Reset VDEC1 */
+@@ -216,7 +223,8 @@ static int vdec_1_start(struct amvdec_session *sess)
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
+ 				   GEN_PWR_VDEC_1_SM1, 0);
+ 	else
+-		regmap_write(core->regmap_ao, AO_RTI_GEN_PWR_ISO0, 0);
++		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
++				   GEN_PWR_ISO_VDEC_1, 0);
+ 	/* Reset DOS top registers */
+ 	amvdec_write_dos(core, DOS_VDEC_MCRCC_STALL_CTRL, 0);
+ 
+diff --git a/drivers/staging/media/meson/vdec/vdec_hevc.c b/drivers/staging/media/meson/vdec/vdec_hevc.c
+index ac9388e19..b9fac5b57 100644
+--- a/drivers/staging/media/meson/vdec/vdec_hevc.c
++++ b/drivers/staging/media/meson/vdec/vdec_hevc.c
+@@ -182,12 +182,19 @@ static int __vdec_hevc_start(struct amvdec_session *sess)
+ 		return ret;
+ 	}
+ 
+-	if (core->platform->revision == VDEC_REVISION_SM1)
++	if (core->platform->revision == VDEC_REVISION_SM1) {
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
+ 				   GEN_PWR_VDEC_HEVC_SM1, 0);
+-	else
++	} else {
++		/*
++		 * h96 0054: powering this core up while its isolation is off locks
++		 * the whole SoC up (see vdec_1.c, which used to remove it).
++		 */
++		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_ISO0,
++				   0xc00, 0xc00);
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
+ 				   GEN_PWR_VDEC_HEVC, 0);
++	}
+ 	usleep_range(10, 20);
+ 
+ 	/* Reset VDEC_HEVC*/

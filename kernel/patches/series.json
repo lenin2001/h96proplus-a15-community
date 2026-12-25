@@ -169,14 +169,64 @@
       "copy": "../config/h96proplus_defconfig",
       "to": "arch/arm64/configs/h96proplus_defconfig",
       "note": "savedefconfig of the #112 .config (sha256 1070eb3f...); regenerates that .config byte for byte"
+    },
+    {
+      "step": 27,
+      "file": "0049-meson-vdec-size-capture-buffers-for-what-the-hardware-writes.patch",
+      "method": "apply",
+      "build": "#114",
+      "note": "the decoder wrote past the end of its picture buffers for about one frame size in five"
+    },
+    {
+      "step": 28,
+      "file": "0050-irqchip-meson-gpio-restore-registers-after-suspend.patch",
+      "method": "apply",
+      "build": "#114",
+      "note": "restores the GPIO interrupt registers after deep sleep, for the Ethernet PHY; not verified on the box yet"
+    },
+    {
+      "step": 29,
+      "file": "0051-drm-meson-overlay-allow-16x-upscale.patch",
+      "method": "apply",
+      "build": "#114",
+      "note": "videos below 216 lines on a 1080p screen"
+    },
+    {
+      "step": 30,
+      "file": "0052-meson-vdec-report-small-pictures-as-they-are.patch",
+      "method": "apply",
+      "build": "#114",
+      "note": "videos below 256x144, and VP9 at exactly 256x144"
+    },
+    {
+      "step": 31,
+      "file": "0053-drm-meson-overlay-fix-swapped-source-crop.patch",
+      "method": "apply",
+      "build": "#114",
+      "note": "a player's zoom mode; found by reading the code, not verified on a screen yet"
+    },
+    {
+      "step": 32,
+      "file": "0054-meson-vdec-keep-hands-off-shared-isolation-register.patch",
+      "method": "apply",
+      "build": "#114",
+      "note": "the whole box locked up when a HEVC or VP9 video followed an H.264 one"
+    },
+    {
+      "step": 33,
+      "file": "0055-meson-vdec-free-per-size-buffers-on-resolution-change.patch",
+      "method": "apply",
+      "build": "#114",
+      "note": "4 to 12 MiB of video memory lost for every resolution change; the patch is not verified on the box yet"
     }
   ],
   "verification": {
     "steps_1_to_4": "byte-exact: after step 3 the git blob hashes of all 19 files touched later equal the pre-image hashes recorded in the #77 snapshot; after step 4 all 19 post-image hashes match",
     "after_step_8": "byte-exact against the maintainer's local commit 124a496af ('kernel #81 exactly as built'): every file the series has touched by then is identical (blob hashes)",
-    "final": "byte-exact against the source hashes recorded in boot111r.manifest (kernel build #112, the last documented running baseline): all 30 source files listed there, the DTS and the .config; the only listed file not reproduced is meson-vdec.mod.c, a build-generated file",
+    "after_step_26": "byte-exact against the source hashes recorded in boot111r.manifest (kernel build #112): all 30 source files listed there, the DTS and the .config; the only listed file not reproduced is meson-vdec.mod.c, a build-generated file",
     "dtb": "the DTS compiles to sha256 26f81f595d10487f92674e681f9809a763a7aed3d66ba4ff09f6d30205a3ffc9, the DTB written to both reserved records on the maintainer's unit",
-    "checked_on": "2026-10-10, against the maintainer's build tree mounted read-only"
+    "checked_on": "2026-10-10, against the maintainer's build tree mounted read-only",
+    "final": "steps 27-33 were written and built on top of step 26 as kernel #114 (2026-12-25); build/prepare-kernel.sh gives the same source tree as the one that build was made from"
   },
   "builds": {
     "#77": "steps 1-4 (state of 2026-09-08)",
@@ -187,8 +237,9 @@
     "#87": "#85 + 0030",
     "#95": "#87 + 0031..0036",
     "#98": "#95 + 0037 + 0038",
-    "#112": "#98 + 0042 + canonical meson_gx_pm + 0044 + 0046 - last documented running baseline (image boot111r)",
-    "#113": "#112 + AVC experiment knobs (0045 vdec1_hz, 0047 h264_vendor_init, 0048 vdec1_mcrcc_reset) - experimental image boot113r, not a baseline; these knobs were never published as patch files"
+    "#112": "#98 + 0042 + canonical meson_gx_pm + 0044 + 0046 = this series up to step 26 (image boot111r)",
+    "#113": "#112 + AVC experiment knobs (0045 vdec1_hz, 0047 h264_vendor_init, 0048 vdec1_mcrcc_reset) - experimental image boot113r, not a baseline; these knobs were never published as patch files",
+    "#114": "#112 + 0049..0055 (2026-12-25) = the whole series"
   },
   "not_applied": [
     {
