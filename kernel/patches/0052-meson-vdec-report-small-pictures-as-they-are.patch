@@ -10,8 +10,9 @@ client's provisional 256x144 queue, whose 16 buffers are also enough for VP9, so
 driver went on without a SOURCE_CHANGE event, and Codec2 waited for it for ever.
 
 Checked on the box against ffmpeg, all planes of every frame: 128x96, 144x256, 160x120,
-176x144, 192x144 (H.264) and 144x256, 176x144, 256x144 (VP9) are exact now. On kernel
-#112 the first ones came out in the wrong size and VP9 256x144 gave 0 frames.
+176x144, 192x144 (H.264) and 144x256, 176x144, 256x144 (VP9) are exact now. With the
+installed kernel #112 the first ones came out in the wrong size and VP9 256x144 gave 0
+frames.
 
 ---
 diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
