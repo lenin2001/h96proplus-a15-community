@@ -3,6 +3,7 @@
  *
  *   vdecraw guard FILE [FRAMES]                    do the frames fit into their buffers?
  *   vdecraw leak  FILE SECONDS                     loop one stream, print the video memory
+ *   vdecraw speed FILE SECONDS                     how many frames per second can the hardware do?
  *   vdecraw stress LIST SECONDS MIN_MS MAX_MS [kill|stop|mix] [SEED]
  *                                                  start and end sessions at random moments
  *
@@ -292,7 +293,7 @@ static void start(struct decoder *d, const struct clip *clip)
 	f.fmt.pix_mp.width = 320;
 	f.fmt.pix_mp.height = 240;
 	f.fmt.pix_mp.num_planes = 1;
-	f.fmt.pix_mp.plane_fmt[0].sizeimage = 1 << 20;
+	f.fmt.pix_mp.plane_fmt[0].sizeimage = 4 << 20;
 	MUST(d->fd, VIDIOC_S_FMT, &f);
 	MUST(d->fd, VIDIOC_REQBUFS, &r);
 	d->n_out = r.count > 8 ? 8 : r.count;
@@ -461,6 +462,42 @@ static int leak(const char *name, int seconds)
 	return 0;
 }
 
+/* The hardware alone: nothing reads the pictures, nothing shows them, no clock slows it down. */
+static int speed(const char *name, int seconds)
+{
+	double first = 0, last = 0, longest = 0, t;
+	struct decoder d = { .loop = 1 };
+	struct clip clip;
+	long frames = 0;
+	int i;
+
+	if (load(&clip, name))
+		return 2;
+	start(&d, &clip);
+	for (t = now(); now() < t + seconds;) {
+		i = step(&d);
+		if (i == -2) {
+			say("the decoder stopped with an error");
+			return 1;
+		}
+		if (i < 0)
+			continue;
+		if (!frames++)
+			first = last = now();
+		if (now() - last > longest)
+			longest = now() - last;
+		last = now();
+		queue_capture(&d, i);
+	}
+	if (frames < 2) {
+		say("%s: no pictures", name);
+		return 1;
+	}
+	say("%s: %dx%d, %ld frames, %.1f per second, longest pause %.0f ms", name, d.width, d.height,
+	    frames, (frames - 1) / (last - first), longest * 1000);
+	return 0;
+}
+
 static void session(const struct clip *clip, int ms, int stop, long *frames)
 {
 	struct decoder d = { .loop = 1 };
@@ -557,10 +594,12 @@ int main(int argc, char **argv)
 		return guard(argv[2], argc > 3 ? atoi(argv[3]) : 40);
 	if (argc >= 4 && !strcmp(argv[1], "leak"))
 		return leak(argv[2], atoi(argv[3]));
+	if (argc >= 4 && !strcmp(argv[1], "speed"))
+		return speed(argv[2], atoi(argv[3]));
 	if (argc >= 6 && !strcmp(argv[1], "stress"))
 		return stress(argv[2], atoi(argv[3]), atoi(argv[4]), atoi(argv[5]),
 			      argc > 6 ? argv[6] : "kill",
 			      argc > 7 ? (unsigned int)atoi(argv[7]) : (unsigned int)time(NULL));
-	fprintf(stderr, "vdecraw guard FILE [FRAMES] | leak FILE SECONDS | stress LIST SECONDS MIN_MS MAX_MS [kill|stop|mix] [SEED]\n");
+	fprintf(stderr, "vdecraw guard FILE [FRAMES] | leak FILE SECONDS | speed FILE SECONDS | stress LIST SECONDS MIN_MS MAX_MS [kill|stop|mix] [SEED]\n");
 	return 2;
 }

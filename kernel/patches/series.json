@@ -182,7 +182,7 @@
       "file": "0050-irqchip-meson-gpio-restore-registers-after-suspend.patch",
       "method": "apply",
       "build": "#114",
-      "note": "restores the GPIO interrupt registers after deep sleep, for the Ethernet PHY; not verified on the box yet"
+      "note": "restores the GPIO interrupt registers after deep sleep, for the Ethernet PHY"
     },
     {
       "step": 29,
@@ -217,7 +217,7 @@
       "file": "0055-meson-vdec-free-per-size-buffers-on-resolution-change.patch",
       "method": "apply",
       "build": "#114",
-      "note": "4 to 12 MiB of video memory lost for every resolution change; the patch is not verified on the box yet"
+      "note": "4 to 12 MiB of video memory lost for every resolution change"
     }
   ],
   "verification": {
@@ -226,7 +226,7 @@
     "after_step_26": "byte-exact against the source hashes recorded in boot111r.manifest (kernel build #112): all 30 source files listed there, the DTS and the .config; the only listed file not reproduced is meson-vdec.mod.c, a build-generated file",
     "dtb": "the DTS compiles to sha256 26f81f595d10487f92674e681f9809a763a7aed3d66ba4ff09f6d30205a3ffc9, the DTB written to both reserved records on the maintainer's unit",
     "checked_on": "2026-10-10, against the maintainer's build tree mounted read-only",
-    "final": "steps 27-33 were written and built on top of step 26 as kernel #114 (2026-12-25); build/prepare-kernel.sh gives the same source tree as the one that build was made from"
+    "final": "steps 27-33 were written and built on top of step 26 as kernel #114 (2026-12-25), which is installed on the maintainer's unit; build/prepare-kernel.sh gives the same source tree as the one that build was made from"
   },
   "builds": {
     "#77": "steps 1-4 (state of 2026-09-08)",

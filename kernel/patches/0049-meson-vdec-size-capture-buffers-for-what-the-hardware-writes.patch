@@ -24,12 +24,12 @@ Also closed, because every one of them ends in the same stray writes:
   another SOURCE_CHANGE;
 - a client format smaller than the stream is refused at STREAMON;
 - streams beyond the supported size are refused instead of being clamped on paper;
-- H.264 and HEVC pictures with a crop of 32 lines or more keep their coded size (the HEVC
-  half was added after the test below).
+- H.264 and HEVC pictures with a crop of 32 lines or more keep their coded size. The strip
+  that such a stream wants to hide is shown then; no real video is known to need this.
 
 Checked on the box: the same streams now stay inside their buffers, and 52 clips of 52
 (H.264, HEVC, VP9, from 128x96 to 1920x1080, upright ones too) match ffmpeg bit for bit on
-every plane.
+every plane. So do the whole pictures of four clips with a crop of 64 lines.
 
 ---
 diff --git a/drivers/staging/media/meson/vdec/codec_h264.c b/drivers/staging/media/meson/vdec/codec_h264.c

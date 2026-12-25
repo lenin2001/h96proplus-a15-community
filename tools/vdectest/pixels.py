@@ -22,7 +22,8 @@ def reference(directory, name):
     width, height = map(int, re.search(r"(\d+)x(\d+)", name).groups())
     luma, chroma = width * height, (width // 2) * (height // 2)
     frames = []
-    with subprocess.Popen(["ffmpeg", "-nostdin", "-loglevel", "error", "-i",
+    whole = ["-apply_cropping", "0"] if ".cut." in name else []
+    with subprocess.Popen(["ffmpeg", "-nostdin", "-loglevel", "error", *whole, "-i",
                            os.path.join(directory, name), "-f", "rawvideo", "-pix_fmt",
                            "yuv420p", "-"], stdout=subprocess.PIPE) as p:
         while len(b := p.stdout.read(luma + 2 * chroma)) == luma + 2 * chroma:
@@ -33,7 +34,7 @@ def reference(directory, name):
 
 
 def make_reference(directory, out):
-    names = sorted(f for f in os.listdir(directory) if re.fullmatch(r"[ahv]\d+x\d+\.(mp4|webm)", f))
+    names = sorted(f for f in os.listdir(directory) if re.fullmatch(r"[ahv]\d+x\d+(\.cut)?\.(mp4|webm)", f))
     with ThreadPoolExecutor(3) as pool:
         ref = dict(pool.map(lambda n: reference(directory, n), names))
     with open(out, "w") as f:
@@ -67,7 +68,7 @@ def compare(ref_file, log):
         ok = bool(expected) and len(frames) == len(expected) == right
         good += ok
         size = frames[0][0] if frames else "none"
-        print(f"{'ok ' if ok else 'BAD'} {clip:16} {right} of {len(expected)} frames exact, "
+        print(f"{'ok ' if ok else 'BAD'} {clip:18} {right} of {len(expected)} frames exact, "
               f"{len(frames)} received, size {size}" + "".join("\n      " + n for n in notes[clip][:3]))
     print(f"{good} of {len(seen)} clips exact")
     return 0 if seen and good == len(seen) else 1

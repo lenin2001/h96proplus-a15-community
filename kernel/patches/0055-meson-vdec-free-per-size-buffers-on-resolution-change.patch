@@ -20,10 +20,11 @@ Two more mistakes in the same place:
 10-bit video is not offered to Android on this box (see media_codecs.xml), so only programs
 that use V4L2 directly could run into the 10-bit part.
 
-The leak was measured on the box. The new code has not run there yet. On a PC the 10-bit
-buffer functions went through 847000 simulated resolution changes with failing allocations
-in between: nothing was lost and every buffer was freed with its own size. The old code
-fails the same test at once.
+Checked on the box on 25.12.2026 with streams that switch between sizes, 44 to 83 changes for
+each codec: there was not less free video memory at the end than at the start. On a PC the
+10-bit buffer functions went through 847000 simulated resolution changes with failing
+allocations in between: nothing was lost and every buffer was freed with its own size. The
+old code fails the same test at once.
 
 ---
 diff --git a/drivers/staging/media/meson/vdec/codec_h264.c b/drivers/staging/media/meson/vdec/codec_h264.c

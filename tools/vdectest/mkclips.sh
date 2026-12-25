@@ -1,7 +1,9 @@
 #!/bin/bash
 # Make the test material on the computer: mkclips.sh OUTPUT_DIR
 #
-#   clips/   short MP4/WebM clips in awkward sizes: aWxH = H.264, hWxH = HEVC, vWxH = VP9
+#   clips/   short MP4/WebM clips in awkward sizes: aWxH = H.264, hWxH = HEVC, vWxH = VP9;
+#            *.cut.mp4 ask the player to hide the last 64 lines. The driver does not do that: it
+#            gives the whole picture, which must be right and must fit into its buffer
 #   es/      raw streams for vdecraw; in switch.* the size changes in the middle, switch10.*
 #            are the same with 10 bits (Android does not offer that on this box, V4L2 does)
 #   ref.json what ffmpeg makes of the clips: the hash of every plane of every frame (pixels.py)
@@ -38,6 +40,17 @@ export -f clip
 { for s in $AVC; do echo a $s; done; for s in $HEVC; do echo h $s; done; for s in $VP9; do echo v $s; done
   for s in $TEN; do echo h10 $s; echo v10 $s; done; } |
     xargs -P "${JOBS:-3}" -L 1 bash -c 'clip $0 $1'
+
+# pictures with a wide strip cut off: cut LETTER WIDTH LINES STRIP
+cut() {
+    o=$1$2x$3.cut.mp4
+    case $1 in a) e="-c:v libx264 -preset veryfast -bf 2"; b=h264 ;;
+               h) e="-c:v libx265 -preset ultrafast -x265-params log-level=error -tag:v hvc1"; b=hevc ;; esac
+    [ -s "$o" ] || ffmpeg -nostdin -y -loglevel error -f lavfi \
+        -i "testsrc2=size=$2x$3:rate=25,noise=alls=12:allf=t" -t 3 -pix_fmt yuv420p $e -g 25 \
+        -bsf:v "${b}_metadata=crop_bottom=$4" "$o"
+}
+for c in a h; do cut $c 1280 768 64; cut $c 1920 1024 64; done
 
 # raw streams: part CODEC FORMAT FRAMES CLIP
 part() {

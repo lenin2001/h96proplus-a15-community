@@ -10,7 +10,9 @@ unnoticed until the next restart. The logs show it after both deep sleeps of 22 
 The registers are saved in the last step before the sleep and compared right after it. What
 differs is written back and named in the kernel log ("register ... changed in suspend").
 
-Not verified on the box yet.
+Checked on the box on 25.12.2026: during a deep sleep of 15 s the registers 0x0, 0x4 and 0xc
+changed (0x4 from 0x19 to 0x7b). They were restored, the "nobody cared" message did not
+come back, the PHY's interrupt goes on counting and the link is up with 1 Gbps.
 
 ---
 diff --git a/drivers/irqchip/irq-meson-gpio.c b/drivers/irqchip/irq-meson-gpio.c

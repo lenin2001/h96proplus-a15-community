@@ -53,21 +53,24 @@
   обезвреженной: `aml_autoscript` переименован, поэтому загрузчик её не
   запускает. Чтобы включить её снова, нужно переименовать файл и положить метку.
 
-## 2. boot: ядро #112
+## 2. boot: ядро #114
 
 | | |
 |---|---|
-| файл | `boot111r-gz-bd.img` (boot image v0) |
-| SHA-256 | `a7fac157d8f470abc5d3d5fc6652ab8badfad6875550bba936a6c2355e1b2114` |
-| ядро | сборка **#112** (`uname -v` начинается с `#112`) |
-| записан | 25.09.2026 |
+| файл | `boot114.img` (boot image v0, 21614592 байта) |
+| SHA-256 | `5879225f9df29277334491b0d6e63c7d4cfe6ccd92e7d9edb6001d3f408949c0` |
+| ядро | сборка **#114** (`uname -v` начинается с `#114`) |
+| записан | 25.12.2026 |
 
-Имя файла историческое и совпадает с номером одной из попыток. Номер сборки
-ядра надо смотреть в `uname -v`. Дерево #112 — это Linux v7.1 плюс ряд
-[kernel/patches/series.json](kernel/patches/series.json). 10.10.2026 оно было
-сверено побайтно: 30 из 30 файлов, а также `.config` и DTS
-([kernel/README.md](kernel/README.md)). Разделы vendor, system и data ядро
-получает строкой `blkdevparts` из командной строки.
+Ядро собрано из ряда [kernel/patches/series.json](kernel/patches/series.json), ramdisk
+взят из прежнего образа, а образ сделал `build/mkbootimg.sh`. Разделы vendor, system
+и data ядро получает строкой `blkdevparts` из командной строки.
+
+До 25.12 на приставке стояло ядро #112 в образе `boot111r-gz-bd.img` (21616640 байт,
+`a7fac157d8f470abc5d3d5fc6652ab8badfad6875550bba936a6c2355e1b2114`, записан 25.09).
+Имя у него историческое, номер сборки надо смотреть в `uname -v`. 10.10.2026 дерево
+#112 сверено побайтно: 30 из 30 файлов, а также `.config` и DTS
+([kernel/README.md](kernel/README.md)).
 
 ## 3. vendor: пересадки до graft9
 
@@ -182,7 +185,7 @@ SmartTube Stable не установлен намеренно: у Beta и Stable
 |---|---|---|
 | загрузчик и env | стоковые плюс две переменные env (`saveenv`) | те же две переменные пишет последний шаг `h96install.py install` с бэкапом и сверкой CRC (с 29.11, **на железе не проверено**); вручную через UART — запасной путь ([INSTALL.md, раздел 10](INSTALL.md)) |
 | DTB | `26f81f59…` | тот же DTS, тот же DTB |
-| ядро | #112 (25.12) | #114: тот же ряд плюс исправления 0049–0055 ([STATUS.md](STATUS.md)) |
+| ядро | #114 (с 25.12) | #114, из того же ряда ([STATUS.md](STATUS.md)) |
 | vendor | пересадки до graft9 | чистая сборка из исходников, **на железе не запускалась** |
 | system | пересадки на частную базу, внутри Google и Monet | чистая сборка: без Google, в образе MovieLauncher, патчи «Настроек» внутри. **На железе не запускалась** |
 | загрузочная анимация | есть | та же: [tools/bootanim](tools/bootanim/README.md) делает zip, `device.mk` кладёт его в `/system/media` (с 29.11, проверено сборкой, на железе — нет) |
@@ -225,8 +228,8 @@ adb -s <адрес>:5555 shell 'uname -v; getprop ro.build.fingerprint
 ```bash
 adb -s <адрес>:5555 root
 adb -s <адрес>:5555 shell 'dd if=/dev/block/mmcblk1 bs=1048576 skip=836 count=32 2>/dev/null |
-  head -c 21616640 | sha256sum'
-# ожидается a7fac157d8f470abc5d3d5fc6652ab8badfad6875550bba936a6c2355e1b2114
+  head -c 21614592 | sha256sum'
+# ожидается 5879225f9df29277334491b0d6e63c7d4cfe6ccd92e7d9edb6001d3f408949c0
 adb -s <адрес>:5555 shell 'dd if=/dev/block/mmcblk1 bs=1048576 skip=876 count=884 2>/dev/null |
   head -c 926183424 | sha256sum'
 # ожидается e0c398e222483c653ca8b1724697edaa4cf2b51c1b87f69831470c2ab59c7de8
