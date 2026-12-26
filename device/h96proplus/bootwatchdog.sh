@@ -133,6 +133,13 @@ snapshot_wedge() {
     sync
 }
 
+# ── загрузился ли Android ─────────────────────────────────────────────────
+# 26.12.2026: после падения интерфейса sys.boot_completed остаётся равным 1 от
+# прошлой загрузки. Поэтому init.h96proplus.rc ставит тогда своё свойство, а
+# снимает его, когда Android загрузился ещё раз.
+recovering() { [ "$(getprop vendor.h96.ui_restarted)" = "1" ]; }
+finished() { [ "$(getprop sys.boot_completed)" = "1" ] && ! recovering; }
+
 # ── перезагрузка в обход init ─────────────────────────────────────────────
 hard_reboot() {
     reason="$1"
@@ -146,6 +153,12 @@ hard_reboot() {
         echo "  init.svc.vendor.media.c2=$(getprop init.svc.android-hardware-media-c2-v4l2-hal-1-2)"
     } >> /data/bootwatchdog.log 2>&1
     snapshot_wedge
+    # Снимок занимает до полуминуты, Android мог за это время ожить.
+    if finished; then
+        echo "BOOTWATCHDOG: Android загрузился, перезагрузка отменена" > /dev/kmsg
+        echo "CANCELLED $(date)" >> /data/bootwatchdog.log
+        return
+    fi
     escalate_try_flag
 
     sync
@@ -193,13 +206,28 @@ clear_boot_counter() {
     fi
 }
 
-i=0
+# 26.12.2026: система уже работала, а интерфейс упал. Android загружается тогда
+# меньше чем за минуту, ждать двадцать минут незачем.
+RECOVER_CHECKS=10    # 10 x 30 с = 5 минут
+
+i=0                  # сколько раз уже прошло по 30 секунд
 adbd_seen=0
+recovery=0
 while : ; do
-    if [ "$(getprop sys.boot_completed)" = "1" ]; then
+    if finished; then
         echo "OK $(date): загрузка завершена за $((i * 30)) с" >> /data/bootwatchdog.log
         clear_boot_counter
-        exit 0
+        finished && exit 0
+    fi
+
+    # Сторож мог ещё ждать первую загрузку: отсчёт начинается заново. Но только
+    # один раз – если интерфейс падает каждые пять секунд, срок не отодвигается.
+    if [ "$recovery" = "0" ] && recovering; then
+        recovery=1
+        i=0
+        adbd_seen=1
+        SLOW_CHECKS=$RECOVER_CHECKS
+        echo "UI-RESTARTED $(date)" >> /data/bootwatchdog.log
     fi
 
     # Признак того, что init жив и продвигается.
@@ -214,14 +242,12 @@ while : ; do
         echo "BOOTWATCHDOG: (re)applied $IP on eth0" > /dev/kmsg
     fi
 
-    i=$((i + 1))
-
     if [ "$adbd_seen" = "0" ] && [ $i -ge $WEDGE_CHECKS ]; then
         hard_reboot "init заблокирован: за $((i * 30)) с не поднялся даже adbd"
-    fi
-    if [ $i -ge $SLOW_CHECKS ]; then
+    elif [ $i -ge $SLOW_CHECKS ]; then
         hard_reboot "загрузка не завершилась за $((i * 30)) с"
     fi
 
     sleep 30
+    i=$((i + 1))
 done
