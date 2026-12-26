@@ -7,14 +7,41 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/reboot.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+#include <linux/if.h>
+#include <linux/mii.h>
 #include <linux/reboot.h>
+#include <linux/sockios.h>
 
 #ifndef __NR_kexec_file_load
 #define __NR_kexec_file_load 294
 #endif
+
+/*
+ * The network card goes on writing received packets into memory that belongs to the new kernel, until its
+ * driver takes over. Now and then that kernel died in its first seconds, with a damaged list or
+ * pointer somewhere. So let the PHY sleep: nothing is received any more, and the new kernel wakes it up.
+ * Setting the link down is no way: that leaves the PHY in reset, and the new kernel does not find it.
+ */
+static void quiet_network(const char *name)
+{
+	struct ifreq ifr = { 0 };
+	struct mii_ioctl_data *mii = (struct mii_ioctl_data *)&ifr.ifr_data;
+	int s = socket(AF_INET, SOCK_DGRAM, 0);
+
+	strncpy(ifr.ifr_name, name, IFNAMSIZ - 1);
+	if (s < 0 || ioctl(s, SIOCGMIIPHY, &ifr))
+		return;
+	mii->reg_num = MII_BMCR;
+	mii->val_in = BMCR_PDOWN;
+	if (!ioctl(s, SIOCSMIIREG, &ifr))
+		usleep(50000);
+	close(s);
+}
 
 int main(int argc, char **argv)
 {
@@ -44,6 +71,7 @@ int main(int argc, char **argv)
 	fflush(stdout);
 	if (argc > 4 && !strcmp(argv[4], "go")) {
 		sync();
+		quiet_network("eth0");
 		reboot(LINUX_REBOOT_CMD_KEXEC);
 		perror("reboot");
 		return 1;

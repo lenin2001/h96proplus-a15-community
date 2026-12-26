@@ -63,16 +63,30 @@ class IntegrationTests(unittest.TestCase):
         # belongs to test starts from memory only (tools/vdectest/kexec-try.sh)
         self.assertNotIn("cma=", cmd)
 
-    def test_capture_is_mmap_and_queued_before_streamon(self):
+    def test_capture_is_queued_before_streamon(self):
         src = read("aosp-overlay/external/v4l2_codec2/v4l2/V4L2Decoder.cpp")
-        self.assertNotRegex(src, r"startOutputQueue\([^;]+V4L2_MEMORY_DMABUF")
         start = src.split("bool V4L2Decoder::startOutputQueue(", 1)[1].split("void V4L2Decoder::decode(", 1)[0]
-        self.assertLess(start.index("queueMMap()"), start.index("mOutputQueue->streamon()"))
+        # the driver's own buffers; those of the surface arrive later, one by one
+        copying = start.split("return true;", 1)[1]
+        self.assertLess(copying.index("queueMMap()"), copying.index("mOutputQueue->streamon()"))
         self.assertLess(start.index("mDecodedMmapFrames.pop()"), start.index("deallocateBuffers()"))
         self.assertLess(start.index("deallocateBuffers()"), start.index("setupOutputFormat("))
         flush = src.split("void V4L2Decoder::flush()", 1)[1].split("void V4L2Decoder::serviceDeviceTask", 1)[0]
         self.assertLess(flush.index("queueMMap()"), flush.index("mOutputQueue->streamon()"))
+        self.assertLess(flush.index("queueBlock(slot)"), flush.index("mOutputQueue->streamon()"))
         self.assertIn("mDecodedMmapFrames.push(std::move(dequeuedBuffer))", src)
+
+    def test_direct_output_only_where_the_driver_picks_the_buffers(self):
+        src = read("aosp-overlay/external/v4l2_codec2/v4l2/V4L2Decoder.cpp")
+        rule = src.split("bool V4L2Decoder::canOutputDirectly()", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn("mCodec != VideoCodec::VP9 && mCodec != VideoCodec::HEVC", rule)
+        self.assertIn("isForSurface()", rule)
+        # the kernel has only the length of the first plane to know that all of it is there
+        queue = src.split("bool V4L2Decoder::queueBlock(", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(queue.index("setPlaneSize(0, dmabufSize(fds[0]))"), queue.index("queueDMABuf(fds)"))
+        # a new block is looked at before the decoder may write into it
+        ready = src.split("void V4L2Decoder::onVideoFrameReady(", 1)[1].split("\n}\n", 1)[0]
+        self.assertLess(ready.index("layoutFits("), ready.index("queueBlock("))
 
     def test_copy_unmaps_and_allocator_reports_errors(self):
         src = read("aosp-overlay/external/v4l2_codec2/v4l2/V4L2Decoder.cpp")

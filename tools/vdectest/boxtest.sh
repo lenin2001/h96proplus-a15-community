@@ -8,8 +8,16 @@
 #   boxtest.sh play SECONDS GUARD_MB "CLIPS" [GAP]
 #                                    clip after clip through Codec2 and the display, each one
 #                                    killed by the next; memguard watches GUARD_MB of memory
+#   boxtest.sh frames "FILES" [dma] [hold=N] [pause=N:MS] ...
+#                                    raw streams (es/..., special/...) without Android, the checksums
+#                                    of every picture. For pixels.py raw
+#   boxtest.sh scenario "CLIP[,N:ACTION,...]"...
+#                                    what a player does: seeks, another quality, a new surface, the end
+#                                    and again. Actions: see tools/dectest. For pixels.py scenario
+#   boxtest.sh smooth "CLIPS"        play them in real time: how many pictures are late or left out?
 #
-# pixels, planes and play need the app from tools/dectest. CLIPS = names of files in clips/, or @FILE.
+# pixels, planes, play, scenario and smooth need the app from tools/dectest. CLIPS = names of files in
+# clips/, or @FILE.
 cd "$(dirname "$0")" || exit 1
 HERE=$(pwd); APP=com.h96.dectest; DBG=/sys/kernel/debug
 [ -d $DBG/dri ] || mount -t debugfs none $DBG
@@ -89,5 +97,35 @@ play)
     [ $g != 0 ] && { wait $g; tail -3 $log; rm -f $log; }
     dmesg | grep -E "BUG|Unable to handle|Oops|stall|SError|Bad page|h96: CAPTURE" | tail -5 ;;
 
-*)  sed -n '2,13p' "$0"; exit 2 ;;
+frames)
+    files=$2; shift 2; chmod 755 vdecraw
+    for f in $files; do echo "@@ $f"; timeout 120 ./vdecraw frames $f "$@"; done ;;
+
+scenario)
+    shift; logcat -G 4M
+    for s in "$@"; do
+        am force-stop $APP; logcat -c; echo "@@ $s"
+        am start -S -n $APP/.MainActivity --es script "$HERE/clips/$s" > /dev/null 2>&1
+        n=0; while [ $n -lt 120 ] && ! logcat -d -s H96DEC:* | grep -q "SCENARIO END"; do
+            sleep 0.5; n=$((n + 1)); done
+        logcat -d -v raw -s H96DEC:* | grep -vE "^-----"
+    done
+    am force-stop $APP ;;
+
+smooth)
+    for f in $(names "$2"); do
+        dumpsys SurfaceFlinger --timestats -disable -clear > /dev/null
+        dumpsys SurfaceFlinger --timestats -enable > /dev/null
+        logcat -c; show $f --ez player true
+        n=0; while [ $n -lt 80 ] && ! logcat -d -s H96DEC:* | grep -q " END "; do
+            sleep 0.5; n=$((n + 1)); done
+        dumpsys SurfaceFlinger --timestats -dump > /dev/h96ts
+        echo "$f: $(logcat -d -s H96DEC:* | grep -oE "PLAYER .*" | tail -1), $(
+            awk '/^layerName/ {on = index($0, "SurfaceView[com.h96.dectest") > 0}
+                 on && /^totalFrames/ {print "on the screen " $3; exit}' /dev/h96ts)"
+        rm -f /dev/h96ts
+    done
+    am force-stop $APP; dumpsys SurfaceFlinger --timestats -disable -clear > /dev/null ;;
+
+*)  sed -n '2,24p' "$0"; exit 2 ;;
 esac

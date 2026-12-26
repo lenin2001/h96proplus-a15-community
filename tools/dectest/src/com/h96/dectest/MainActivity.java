@@ -30,6 +30,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     static final String TAG = "H96DEC";
     volatile boolean stop = false;
     Thread worker;
+    Scenario scenario;
     long session;
 
     String path, rawPath, idxPath;
@@ -37,6 +38,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     String mime;
     boolean doSeek;
     boolean realtime;
+    boolean player;           // pace the pictures as ExoPlayer does and count late and dropped ones
+    volatile long vsyncNs;    // time of a recent vertical sync
     boolean byteBufferMode;   // decode into an ImageReader Surface and log per-frame Y-plane MD5
     boolean hashFrames;       // 25.09: in byteBufferMode, false = acquire/close images without MD5 (output path without the hashing cost)
     int maxFrames;            // stop after N output frames in byteBufferMode (0 = all)
@@ -57,6 +60,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         session = System.nanoTime() % 1000000L;
+        if (getIntent().getBooleanExtra("caps", false)) { logCaps(); finish(); return; }
+        String script = getIntent().getStringExtra("script");
+        if (script != null) { scenario = new Scenario(script); scenario.start(); return; }
         path = getIntent().getStringExtra("file");
         rawPath = getIntent().getStringExtra("raw");
         idxPath = getIntent().getStringExtra("idx");
@@ -66,6 +72,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (mime == null) mime = "video/avc";
         doSeek = getIntent().getBooleanExtra("seek", false);
         realtime = getIntent().getBooleanExtra("realtime", true);
+        player = getIntent().getBooleanExtra("player", false);
         width = getIntent().getIntExtra("w", 1920);
         height = getIntent().getIntExtra("h", 1080);
         seekAfterAu = getIntent().getIntExtra("seekAfter", 150);
@@ -86,6 +93,38 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         SurfaceView sv = new SurfaceView(this);
         sv.getHolder().addCallback(this);
         setContentView(sv);
+        if (player) {
+            android.view.Choreographer.getInstance().postFrameCallback(new android.view.Choreographer.FrameCallback() {
+                public void doFrame(long timeNs) {
+                    vsyncNs = timeNs;
+                    if (!stop) android.view.Choreographer.getInstance().postFrameCallbackDelayed(this, 500);
+                }
+            });
+        }
+    }
+
+    /** What do the video decoders promise? Players ask exactly this before they choose a format. */
+    void logCaps() {
+        final int[][] sizes = { { 640, 360 }, { 854, 480 }, { 1280, 720 }, { 1920, 1080 }, { 2560, 1440 }, { 3840, 2160 }, { 7680, 4320 } };
+        for (android.media.MediaCodecInfo c : new android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
+            if (c.isEncoder()) continue;
+            for (String type : c.getSupportedTypes()) {
+                if (!type.startsWith("video/")) continue;
+                android.media.MediaCodecInfo.CodecCapabilities caps = c.getCapabilitiesForType(type);
+                StringBuilder s = new StringBuilder("CAPS " + type.substring(6) + " " + c.getName());
+                for (int[] wh : sizes) {
+                    s.append(" ").append(wh[1]).append("p");
+                    for (int k = 0; k < 4; k++) {   // 30 and 60 pictures per second, wide and upright
+                        int rate = k % 2 == 0 ? 30 : 60;
+                        boolean ok = caps.getVideoCapabilities().areSizeAndRateSupported(wh[k / 2], wh[1 - k / 2], rate);
+                        s.append(k == 0 ? ":" : k == 2 ? "/" : ",").append(ok ? "" + rate : "-");
+                    }
+                }
+                s.append(" profiles");
+                for (android.media.MediaCodecInfo.CodecProfileLevel p : caps.profileLevels) s.append(" ").append(p.profile).append(":").append(p.level);
+                Log.i(TAG, s.toString());
+            }
+        }
     }
 
     @Override public void surfaceCreated(SurfaceHolder h) {
@@ -101,7 +140,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
     @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int ht) {}
     @Override public void surfaceDestroyed(SurfaceHolder h) { stop = true; }
-    @Override protected void onDestroy() { stop = true; super.onDestroy(); }
+    @Override protected void onDestroy() { stop = true; if (scenario != null) scenario.quit(); super.onDestroy(); }
 
     // ---- raw Annex-B + index ------------------------------------------------------------
     static class Au { long pos; int size; long pts; boolean key; }
@@ -258,7 +297,72 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
         codec.configure(fmt, target, null, 0);
         codec.start();
-        runLoop(codec, new ExtractorSource(ex));
+        if (player) runPlayer(codec, new ExtractorSource(ex)); else runLoop(codec, new ExtractorSource(ex));
+    }
+
+    /**
+     * Plays as ExoPlayer does. The clock starts with the first picture; each picture is handed to
+     * the screen at most 50 ms before its time, aimed at the nearest vertical sync, and dropped
+     * when it is more than 30 ms late. In runLoop() the clock starts before the decoder does, so
+     * every clip begins late there, which says nothing about real players.
+     */
+    void runPlayer(MediaCodec codec, Source src) throws InterruptedException {
+        final long period = (long) (1e9 / getWindowManager().getDefaultDisplay().getRefreshRate());
+        java.util.ArrayDeque<long[]> ready = new java.util.ArrayDeque<long[]>();
+        BufferInfo info = new BufferInfo();
+        long[] pts = new long[1];
+        long begin = System.nanoTime(), t0 = 0, in = 0, shown = 0, late = 0, dropped = 0, least = Long.MAX_VALUE;
+        boolean inEos = false, outEos = false;
+
+        while (!stop && !(outEos && ready.isEmpty())) {
+            boolean idle = true;
+            int i;
+            if (!inEos && (i = codec.dequeueInputBuffer(0)) >= 0) {
+                int size = src.next(codec.getInputBuffer(i), pts);
+                inEos = size < 0;
+                codec.queueInputBuffer(i, 0, Math.max(size, 0), inEos ? 0 : pts[0],
+                        inEos ? MediaCodec.BUFFER_FLAG_END_OF_STREAM : 0);
+                if (!inEos) in++;
+                idle = false;
+            }
+            if (!outEos && (i = codec.dequeueOutputBuffer(info, 0)) != MediaCodec.INFO_TRY_AGAIN_LATER) {
+                if (i == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED)
+                    Log.i(TAG, "sess=" + session + " OUTPUT_FORMAT_CHANGED " + codec.getOutputFormat());
+                if (i >= 0) {
+                    outEos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                    if (info.size > 0) ready.add(new long[] { i, info.presentationTimeUs * 1000 });
+                    else codec.releaseOutputBuffer(i, false);
+                    if (t0 == 0) {
+                        long now = System.nanoTime();
+                        t0 = now + 50000000L - info.presentationTimeUs * 1000;
+                        Log.i(TAG, "sess=" + session + " FIRST OUTPUT after " + (now - begin) / 1000000 + " ms");
+                    }
+                }
+                idle = false;
+            }
+            while (!ready.isEmpty()) {
+                long due = t0 + ready.peek()[1], early = due - System.nanoTime();
+                if (early > 50000000L) break;
+                int index = (int) ready.poll()[0];
+                least = Math.min(least, early);
+                if (early < -30000000L) {
+                    dropped++;
+                    codec.releaseOutputBuffer(index, false);
+                    continue;
+                }
+                if (early < 0) late++;
+                shown++;
+                if (vsyncNs != 0) due = vsyncNs + Math.round((due - vsyncNs) / (double) period) * period - period * 4 / 5;
+                codec.releaseOutputBuffer(index, due);
+            }
+            if (idle) Thread.sleep(1);
+        }
+        Log.i(TAG, "sess=" + session + " PLAYER in=" + in + " shown=" + shown + " late=" + late + " dropped=" + dropped
+                + " least time left " + least / 1000000 + " ms");
+        Thread.sleep(100);
+        Log.i(TAG, "sess=" + session + " END in=" + in + " out=" + (shown + dropped) + " rendered=" + shown);
+        try { codec.stop(); codec.release(); } catch (Throwable t) {}
+        src.close();
     }
 
     void runLoop(MediaCodec codec, Source src) {

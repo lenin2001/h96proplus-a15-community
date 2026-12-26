@@ -1,5 +1,6 @@
 #!/system/bin/sh
-# kexec-try.sh IMAGE - runs ON THE BOX, as root: start another kernel from memory.
+# kexec-try.sh IMAGE [OPTIONS] - runs ON THE BOX, as root: start another kernel from memory, with more
+# options for its command line if you like.
 #
 # Nothing is written to the eMMC. A restart, a power cycle or the watchdog (about 30 s after a
 # lock-up) brings the installed kernel back. IMAGE is the raw arm64 Image, not Image.gz.
@@ -12,12 +13,13 @@
 # - Panfrost reports "power transition timeout" once;
 # - the USB devices, the network and the HDMI output are set up a second time.
 cd "$(dirname "$0")" || exit 1
-[ -f "$1" ] && [ -f ramdisk.img ] || { sed -n '2,8p' "$0"; exit 2; }
-echo "$(cat /proc/cmdline) cma=384M" > cmdline.txt
-./kexecload "$1" ramdisk.img cmdline.txt || exit 1
+[ -f "$1" ] && [ -f ramdisk.img ] || { sed -n '2,9p' "$0"; exit 2; }
+image=$1; shift
+echo "$(cat /proc/cmdline) cma=384M $*" > cmdline.txt
+./kexecload "$image" ramdisk.img cmdline.txt || exit 1
 # from here on a broken adb connection must not stop the script half-way
 trap '' HUP PIPE
 stop; sleep 3
 # everything written, then read-only: the running system is about to vanish
 sync; echo s > /proc/sysrq-trigger; sleep 1; echo u > /proc/sysrq-trigger; sleep 2
-./kexecload "$1" ramdisk.img cmdline.txt go
+./kexecload "$image" ramdisk.img cmdline.txt go
