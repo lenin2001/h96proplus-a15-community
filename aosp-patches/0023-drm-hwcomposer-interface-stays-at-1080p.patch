@@ -1,0 +1,62 @@
+Subject: [PATCH 0023] drm_hwcomposer: the interface stays at 1080p on larger screens
+
+A 4K television prefers 3840x2160. Android then draws its interface at that size: four times the
+work for the GPU, everything half as large as intended (the density is that of a 1080p screen), and
+2 GB/s for reading it, of the 4.6 GB/s that the memory gives. Leave out modes above 1920x1200 if the
+screen has a smaller one, and prefer the largest of those that is nearest to 60 Hz.
+
+A 4K video is still decoded completely, the decoder makes it smaller (kernel patch 0083).
+
+"setprop persist.vendor.h96.big_modes 1" and a restart bring the large modes back.
+---
+diff --git a/hwc2_device/HwcDisplayConfigs.cpp b/hwc2_device/HwcDisplayConfigs.cpp
+index fa1d2a9..2112c5d 100644
+--- a/hwc2_device/HwcDisplayConfigs.cpp
++++ b/hwc2_device/HwcDisplayConfigs.cpp
+@@ -166,6 +166,46 @@ HWC2::Error HwcDisplayConfigs::Update(DrmConnector &connector) {
+     preferred_config_group_id = 1;
+   }
+ 
++  /*
++   * h96 26.12.2026: a 4K television asks for 3840x2160. The interface would be drawn at that size
++   * then: four times the work for this GPU, everything half as large as it should be (the density is
++   * that of a 1080p screen), and reading it 60 times per second would take 2 GB/s of the 4.6 that the
++   * memory gives. So the box stays at 1080p, a 4K video is made smaller by the decoder.
++   * "setprop persist.vendor.h96.big_modes 1" and a restart let the television have its way again.
++   */
++  if (property_get_bool("persist.vendor.h96.big_modes", 0) == 0) {
++    auto is_big = [](const HwcDisplayConfig &c) {
++      return c.mode.GetRawMode().hdisplay > 1920 ||
++             c.mode.GetRawMode().vdisplay > 1200;
++    };
++    auto pixels = [](const HwcDisplayConfig &c) {
++      return uint32_t(c.mode.GetRawMode().hdisplay) *
++             c.mode.GetRawMode().vdisplay;
++    };
++    const HwcDisplayConfig *best = nullptr;
++    for (const auto &[id, c] : hwc_configs) {
++      if (c.disabled || c.IsInterlaced() || is_big(c))
++        continue;
++      if (best == nullptr || pixels(c) > pixels(*best) ||
++          (pixels(c) == pixels(*best) &&
++           fabsf(c.mode.GetVRefresh() - 60.0F) <
++               fabsf(best->mode.GetVRefresh() - 60.0F))) {
++        best = &c;
++      }
++    }
++    if (best != nullptr) {
++      for (auto &[id, c] : hwc_configs)
++        c.disabled = c.disabled || is_big(c);
++      if (hwc_configs[preferred_config_id].disabled) {
++        ALOGI("h96: %s instead of the preferred mode %s",
++              best->mode.GetName().c_str(),
++              hwc_configs[preferred_config_id].mode.GetName().c_str());
++        preferred_config_id = best->id;
++        preferred_config_group_id = best->group_id;
++      }
++    }
++  }
++
+   for (uint32_t group = 1; group < last_group_id; group++) {
+     bool has_interlaced = false;
+     bool has_progressive = false;

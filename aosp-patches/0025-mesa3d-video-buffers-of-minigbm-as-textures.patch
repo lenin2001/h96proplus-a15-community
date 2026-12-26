@@ -1,0 +1,160 @@
+Subject: [PATCH 0025] mesa3d: video buffers of minigbm can be textures
+
+Every video began with 8 to 16 black pictures. SurfaceFlinger lets the GPU draw them, as long as the
+window is still being opened, and Mesa refused the buffer: "unimportable buffer". The same was true for
+every video that an app shows inside its own window (TextureView, browsers) and for screenshots.
+
+Mesa asks the old gralloc module for the layout of a video buffer. Here the allocator is minigbm, a
+service with a mapper that a build with the NDK cannot use. But everything Mesa wants to know is in
+the handle of the buffer, and the colour space is in the small shared memory behind it.
+
+If the handle does not carry the magic number of minigbm, everything stays as it was.
+---
+diff --git a/src/util/u_gralloc/u_gralloc_fallback.c b/src/util/u_gralloc/u_gralloc_fallback.c
+index 44fb32d..cc9f4dc 100644
+--- a/src/util/u_gralloc/u_gralloc_fallback.c
++++ b/src/util/u_gralloc/u_gralloc_fallback.c
+@@ -17,6 +17,7 @@
+ #include <dlfcn.h>
+ #include <errno.h>
+ #include <string.h>
++#include <sys/mman.h>
+ 
+ struct fallback_gralloc {
+    struct u_gralloc base;
+@@ -41,6 +42,106 @@ get_native_buffer_fds(const native_handle_t *handle, int fds[3])
+    return handle->numFds;
+ }
+ 
++/*
++ * h96 26.12.2026: the handle of minigbm (cros_gralloc/cros_gralloc_handle.h there). Its allocator is
++ * a service and its mapper a C++ library, a build with the NDK can use neither, and without them
++ * every video buffer was refused: "No gralloc hwmodule detected (video buffers won't be supported)".
++ * Everything that is asked for here is in the handle itself. The colour space can change, it is in a
++ * small piece of shared memory (cros_gralloc_buffer_metadata.h), the last of the descriptors.
++ */
++#define MINIGBM_MAGIC 0xABCDDCBA
++#define MINIGBM_NAME_SIZE 1024
++
++struct minigbm_handle {
++   native_handle_t base;
++   int32_t fds[5];
++   uint32_t strides[4];
++   uint32_t offsets[4];
++   uint32_t sizes[4];
++   uint32_t id;
++   uint32_t width;
++   uint32_t height;
++   uint32_t format; /* DRM_FORMAT_ */
++   uint32_t tiling;
++   uint64_t format_modifier;
++   uint64_t use_flags;
++   uint32_t magic;
++   uint32_t pixel_stride;
++   int32_t droid_format;
++   int64_t usage;
++   uint32_t num_planes;
++   uint64_t reserved_region_size;
++   uint64_t total_size;
++} __attribute__((packed));
++
++struct minigbm_metadata {
++   char name[MINIGBM_NAME_SIZE];
++   int32_t blend_mode;
++   int32_t dataspace;
++};
++
++static const struct minigbm_handle *
++get_minigbm_handle(const native_handle_t *handle)
++{
++   const struct minigbm_handle *h = (const struct minigbm_handle *)handle;
++   const int size = (sizeof(*h) - sizeof(native_handle_t)) / sizeof(int);
++
++   if (!handle || handle->numFds + handle->numInts < size ||
++       h->magic != MINIGBM_MAGIC || h->num_planes < 1 || h->num_planes > 4 ||
++       h->num_planes > (uint32_t)handle->numFds)
++      return NULL;
++
++   return h;
++}
++
++static int
++fallback_gralloc_get_color_info(struct u_gralloc *gralloc,
++                                struct u_gralloc_buffer_handle *hnd,
++                                struct u_gralloc_buffer_color_info *out)
++{
++   const struct minigbm_handle *h = get_minigbm_handle(hnd->handle);
++   int32_t dataspace = 0;
++
++   if (!h || !is_hal_format_yuv(hnd->hal_format))
++      return -EINVAL;
++
++   if (h->num_planes < (uint32_t)hnd->handle->numFds) {
++      const struct minigbm_metadata *m =
++         mmap(NULL, sizeof(*m), PROT_READ, MAP_SHARED, h->fds[h->num_planes], 0);
++
++      if (m != MAP_FAILED) {
++         dataspace = m->dataspace;
++         munmap((void *)m, sizeof(*m));
++      }
++   }
++
++   out->horizontal_siting = __DRI_YUV_CHROMA_SITING_0;
++   out->vertical_siting = __DRI_YUV_CHROMA_SITING_0_5;
++   out->sample_range =
++      (dataspace & HAL_DATASPACE_RANGE_MASK) == HAL_DATASPACE_RANGE_FULL
++         ? __DRI_YUV_FULL_RANGE : __DRI_YUV_NARROW_RANGE;
++
++   switch (dataspace & HAL_DATASPACE_STANDARD_MASK) {
++   case HAL_DATASPACE_STANDARD_BT709:
++      out->yuv_color_space = __DRI_YUV_COLOR_SPACE_ITU_REC709;
++      break;
++   case HAL_DATASPACE_STANDARD_BT2020:
++   case HAL_DATASPACE_STANDARD_BT2020_CONSTANT_LUMINANCE:
++      out->yuv_color_space = __DRI_YUV_COLOR_SPACE_ITU_REC2020;
++      break;
++   case HAL_DATASPACE_STANDARD_UNSPECIFIED:
++      /* nobody has said it: as everywhere, the size tells SD from HD */
++      out->yuv_color_space = h->width > 1024 || h->height > 576
++                                ? __DRI_YUV_COLOR_SPACE_ITU_REC709
++                                : __DRI_YUV_COLOR_SPACE_ITU_REC601;
++      break;
++   default:
++      out->yuv_color_space = __DRI_YUV_COLOR_SPACE_ITU_REC601;
++   }
++
++   return 0;
++}
++
+ static int
+ fallback_gralloc_get_yuv_info(struct u_gralloc *gralloc,
+                               struct u_gralloc_buffer_handle *hnd,
+@@ -53,6 +154,20 @@ fallback_gralloc_get_yuv_info(struct u_gralloc *gralloc,
+    int fds[3];
+    int ret;
+ 
++   const struct minigbm_handle *h = get_minigbm_handle(hnd->handle);
++
++   if (h) {
++      out->drm_fourcc = h->format;
++      out->modifier = h->format_modifier;
++      out->num_planes = h->num_planes;
++      for (uint32_t i = 0; i < h->num_planes; i++) {
++         out->fds[i] = h->fds[i];
++         out->offsets[i] = h->offsets[i];
++         out->strides[i] = h->strides[i];
++      }
++      return 0;
++   }
++
+    num_fds = get_native_buffer_fds(hnd->handle, fds);
+    if (num_fds == 0)
+       return -EINVAL;
+@@ -190,6 +305,7 @@ u_gralloc_fallback_create()
+    }
+ 
+    gr->base.ops.get_buffer_basic_info = fallback_gralloc_get_buffer_info;
++   gr->base.ops.get_buffer_color_info = fallback_gralloc_get_color_info;
+    gr->base.ops.destroy = destroy;
+ 
+    mesa_logi("Using fallback gralloc implementation");

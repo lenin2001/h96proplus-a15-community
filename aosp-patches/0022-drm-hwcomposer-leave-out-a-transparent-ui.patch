@@ -1,0 +1,283 @@
+Subject: [PATCH 0022] drm_hwcomposer: leave out a UI layer in which nothing is to be seen
+
+The window of a player lies over the video all the time, also when none of its controls are
+visible. The display reads that transparent picture 60 times per second: 500 MB/s of the 4.6 GB/s
+that the memory of this box gives. A 4K60 video from YouTube needs nearly all of it. The decoder took
+23 ms per picture with the layer and 15 ms without.
+
+As long as the layers in the client target do not change, look at some rows of it with every frame,
+all of them within about two seconds. If everything is transparent, commit the video plane alone
+until one of these layers gets a new buffer or another place. Only what lies above all device layers
+is left out, and only if SurfaceFlinger did not ask for client composition itself: it does not
+report new buffers of such layers.
+---
+diff --git a/hwc2_device/HwcDisplay.cpp b/hwc2_device/HwcDisplay.cpp
+index 0ccd100..6182488 100644
+--- a/hwc2_device/HwcDisplay.cpp
++++ b/hwc2_device/HwcDisplay.cpp
+@@ -19,6 +19,17 @@
+ 
+ #include "HwcDisplay.h"
+ 
++#include <drm/drm_fourcc.h>
++#include <linux/dma-buf.h>
++#include <poll.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <cstring>
++
+ #include <cinttypes>
+ 
+ #include <hardware/gralloc.h>
+@@ -679,6 +690,114 @@ AtomicCommitArgs HwcDisplay::CreateModesetCommit(
+   return args;
+ }
+ 
++/*
++ * h96 26.12.2026: the window of a player, with its controls, lies over the video all the time, also
++ * when nothing is drawn in it. The display reads that transparent picture 60 times per second:
++ * 500 MB/s, 2 GB/s on a 4K screen. The memory of this box has no more than 4.6 GB/s to give, and a
++ * 4K60 video from YouTube wants all of it: 23 ms per picture with that layer and 15 ms without.
++ *
++ * So look at the picture, a few rows with every frame, as long as the layers in it do not change.
++ * If all of it is transparent, leave it out until one of them does.
++ */
++bool HwcDisplay::ClientLayerIsEmpty(bool test_only) {
++  uint64_t state = 0;
++  for (auto &l : layers_) {
++    if (l.second.GetValidatedType() != HWC2::Composition::Client)
++      continue;
++    if (l.second.GetRequestedType() != HWC2::Composition::Device) {
++      /*
++       * Of a layer that SurfaceFlinger wants to draw itself in any case we are not told when it
++       * has a new picture, and one of a single colour has none.
++       */
++      if (!test_only) {
++        ui_state_ = 0;
++        ui_empty_ = false;
++      }
++      return false;
++    }
++    state = state * 1000003 + l.first;
++    state = state * 1000003 + l.second.GetChangeCount();
++  }
++
++  if (test_only)
++    return ui_empty_ && state == ui_state_;
++
++  if (state != ui_state_) {
++    ui_state_ = state;
++    ui_still_ = 0;
++    ui_rows_seen_ = 0;
++    ui_empty_ = false;
++    return false;
++  }
++  /* for this frame it stays as it was validated, the next one is without the layer */
++  const bool was_empty = ui_empty_;
++  /* some frames later the last change has been drawn into every buffer */
++  if (!ui_empty_ && ++ui_still_ > 8)
++    ui_empty_ = LookAtClientLayer();
++  return was_empty;
++}
++
++/* Returns true when all rows have been looked at and nothing was found. */
++bool HwcDisplay::LookAtClientLayer() {
++  /* all of it in about two seconds, however many frames there are in that time */
++  const int64_t now = ResourceManager::GetTimeMonotonicNs();
++  const auto ms = uint32_t(std::clamp((now - ui_looked_at_ns_) / 1000000,
++                                      int64_t(16), int64_t(128)));
++  const uint32_t rows_per_frame = ms / 2;
++  ui_looked_at_ns_ = now;
++  const auto &data = client_layer_.GetLayerData();
++  const auto &bi = data.bi;
++
++  if (!client_layer_.IsLayerUsableAsDevice() || !bi ||
++      ui_rows_seen_ == UINT32_MAX || /* something was found */
++      (bi->format != DRM_FORMAT_ABGR8888 && bi->format != DRM_FORMAT_ARGB8888) ||
++      bi->modifiers[0] != 0) {
++    return false;
++  }
++  if (data.acquire_fence) {
++    struct pollfd fence = {.fd = *data.acquire_fence, .events = POLLIN, .revents = 0};
++    if (poll(&fence, 1, 0) != 1 || (fence.revents & POLLIN) == 0)
++      return false; /* still being drawn, next time */
++  }
++
++  const uint32_t rows = std::min(rows_per_frame, bi->height - ui_rows_seen_);
++  const size_t from = bi->offsets[0] + size_t(ui_rows_seen_) * bi->pitches[0];
++  const size_t size = from + size_t(rows) * bi->pitches[0];
++  /* from the beginning: the kernel refuses to map only a part behind it */
++  void *map = mmap(nullptr, size, PROT_READ, MAP_SHARED, bi->prime_fds[0], 0);
++  if (map == MAP_FAILED) {
++    ALOGW("h96: cannot look at the client layer: %s", strerror(errno));
++    ui_rows_seen_ = UINT32_MAX;
++    return false;
++  }
++
++  struct dma_buf_sync sync = {.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
++  /* if it cannot be read properly, it counts as not empty */
++  uint64_t any = ioctl(bi->prime_fds[0], DMA_BUF_IOCTL_SYNC, &sync) == 0 ? 0 : 1;
++  for (uint32_t y = 0; y < rows && any == 0; ++y) {
++    const auto *p = reinterpret_cast<const uint64_t *>(
++        static_cast<const uint8_t *>(map) + from +
++        size_t(y) * bi->pitches[0]);
++    for (uint32_t x = 0; x < bi->width / 2; ++x)
++      any |= p[x];
++    if (bi->width % 2 != 0)
++      any |= reinterpret_cast<const uint32_t *>(p)[bi->width - 1];
++  }
++  sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
++  ioctl(bi->prime_fds[0], DMA_BUF_IOCTL_SYNC, &sync);
++  munmap(map, size);
++
++  if (any != 0) {
++    ui_rows_seen_ = UINT32_MAX;
++    return false;
++  }
++  ui_rows_seen_ += rows;
++  if (ui_rows_seen_ < bi->height)
++    return false;
++  ALOGI("h96: nothing to be seen over the video, the UI plane goes off");
++  return true;
++}
++
+ HWC2::Error HwcDisplay::CreateComposition(AtomicCommitArgs &a_args) {
+   if (IsInHeadlessMode()) {
+     ALOGE("%s: Display is in headless mode, should never reach here", __func__);
+@@ -732,6 +851,13 @@ HWC2::Error HwcDisplay::CreateComposition(AtomicCommitArgs &a_args) {
+         continue;
+     }
+   }
++  /* h96: only what lies over a video, that is over all device layers */
++  if (use_client_layer && !z_map.empty() &&
++      z_map.rbegin()->first < client_z_order &&
++      type_ != HWC2::DisplayType::Virtual &&
++      ClientLayerIsEmpty(a_args.test_only)) {
++    use_client_layer = false;
++  }
+   if (use_client_layer)
+     z_map.emplace(client_z_order, &client_layer_);
+ 
+diff --git a/hwc2_device/HwcDisplay.h b/hwc2_device/HwcDisplay.h
+index ecca514..bf1a687 100644
+--- a/hwc2_device/HwcDisplay.h
++++ b/hwc2_device/HwcDisplay.h
+@@ -258,6 +258,15 @@ class HwcDisplay {
+ 
+   std::map<hwc2_layer_t, HwcLayer> layers_;
+   HwcLayer client_layer_;
++
++  /* h96: is there nothing at all to be seen in the client layer? */
++  bool ClientLayerIsEmpty(bool test_only);
++  bool LookAtClientLayer();
++  uint64_t ui_state_{};      /* the layers in it, as they were at the last frame */
++  uint32_t ui_still_{};      /* for so many frames they have not changed */
++  int64_t ui_looked_at_ns_{};
++  uint32_t ui_rows_seen_{};  /* so many rows of the picture are transparent */
++  bool ui_empty_{};
+   std::unique_ptr<HwcLayer> writeback_layer_;
+   uint16_t virtual_disp_width_{};
+   uint16_t virtual_disp_height_{};
+diff --git a/hwc2_device/HwcLayer.cpp b/hwc2_device/HwcLayer.cpp
+index cb18fdd..f858e04 100644
+--- a/hwc2_device/HwcLayer.cpp
++++ b/hwc2_device/HwcLayer.cpp
+@@ -18,6 +18,8 @@
+ 
+ #include "HwcLayer.h"
+ 
++#include <cstring>
++
+ #include "HwcDisplay.h"
+ #include "bufferinfo/BufferInfoGetter.h"
+ #include "utils/log.h"
+@@ -25,7 +27,12 @@
+ namespace android {
+ 
+ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
++  const auto pi_before = layer_data_.pi;
++  const auto z_before = z_order_;
++  const auto blend_before = blend_mode_;
++
+   if (layer_properties.buffer) {
++    ++change_count_;
+     layer_data_.acquire_fence = layer_properties.buffer->acquire_fence;
+     buffer_handle_ = layer_properties.buffer->buffer_handle;
+     buffer_handle_updated_ = true;
+@@ -41,6 +48,7 @@ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
+   }
+   if (layer_properties.composition_type) {
+     sf_type_ = layer_properties.composition_type.value();
++    requested_type_ = sf_type_;
+   }
+   if (layer_properties.display_frame) {
+     layer_data_.pi.display_frame = layer_properties.display_frame.value();
+@@ -58,6 +66,18 @@ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
+   if (layer_properties.z_order) {
+     z_order_ = layer_properties.z_order.value();
+   }
++
++  /* SurfaceFlinger repeats the properties, only another value is a change */
++  const auto &pi = layer_data_.pi;
++  if (z_order_ != z_before || blend_mode_ != blend_before ||
++      pi.alpha != pi_before.alpha ||
++      memcmp(&pi.transform, &pi_before.transform, sizeof(pi.transform)) != 0 ||
++      memcmp(&pi.display_frame, &pi_before.display_frame,
++             sizeof(pi.display_frame)) != 0 ||
++      memcmp(&pi.source_crop, &pi_before.source_crop,
++             sizeof(pi.source_crop)) != 0) {
++    ++change_count_;
++  }
+ }
+ 
+ // NOLINTNEXTLINE(readability-convert-member-functions-to-static)
+@@ -92,6 +112,7 @@ HWC2::Error HwcLayer::SetLayerBuffer(buffer_handle_t buffer,
+   layer_data_.acquire_fence = MakeSharedFd(acquire_fence);
+   buffer_handle_ = buffer;
+   buffer_handle_updated_ = true;
++  ++change_count_;
+ 
+   return HWC2::Error::None;
+ }
+@@ -104,6 +125,7 @@ HWC2::Error HwcLayer::SetLayerColor(hwc_color_t /*color*/) {
+ 
+ HWC2::Error HwcLayer::SetLayerCompositionType(int32_t type) {
+   sf_type_ = static_cast<HWC2::Composition>(type);
++  requested_type_ = sf_type_;
+   return HWC2::Error::None;
+ }
+ 
+diff --git a/hwc2_device/HwcLayer.h b/hwc2_device/HwcLayer.h
+index e1d62b7..968a79e 100644
+--- a/hwc2_device/HwcLayer.h
++++ b/hwc2_device/HwcLayer.h
+@@ -80,6 +80,16 @@ class HwcLayer {
+     return layer_data_;
+   }
+ 
++  /* h96: counts the changes of what is to be seen of this layer */
++  uint32_t GetChangeCount() const {
++    return change_count_;
++  }
++
++  /* h96: what SurfaceFlinger wanted. GetSfType() is what it has agreed to in the end. */
++  HWC2::Composition GetRequestedType() const {
++    return requested_type_;
++  }
++
+   void SetLayerProperties(const LayerProperties &layer_properties);
+ 
+   // HWC2 Layer hooks
+@@ -105,6 +115,8 @@ class HwcLayer {
+   HWC2::Composition validated_type_ = HWC2::Composition::Invalid;
+ 
+   uint32_t z_order_ = 0;
++  uint32_t change_count_ = 0;
++  HWC2::Composition requested_type_ = HWC2::Composition::Invalid;
+   LayerData layer_data_;
+ 
+   /* The following buffer data can have 2 sources:

@@ -1,0 +1,287 @@
+Subject: [PATCH 0024] drm_hwcomposer: the colours of videos, and HDR
+
+The composer hands COLOR_ENCODING and COLOR_RANGE of a video to the kernel if its plane has these
+properties, and since the kernel patch 0084 it has them. Two things were missing:
+
+- the plane keeps its properties. A video without a description got the one of the video before;
+- MediaCodec calls every 4K video BT.2020 that does not say what it is. Without HDR that is as good
+  as always wrong, so take it for BT.709 as before.
+
+The kernel can also show HDR10 and HLG videos on an ordinary screen (patch 0085). Tell it which of
+the two a layer is, and tell SurfaceFlinger that HDR layers can be left to us. Otherwise it lets the
+GPU convert them, and that has neither the time nor the memory bandwidth. If the kernel does not have
+the property, everything stays as it was.
+
+"setprop persist.vendor.h96.hdr 0" and a restart switch HDR off again.
+---
+diff --git a/bufferinfo/BufferInfo.h b/bufferinfo/BufferInfo.h
+index b2297f9..21f2056 100644
+--- a/bufferinfo/BufferInfo.h
++++ b/bufferinfo/BufferInfo.h
+@@ -33,6 +33,14 @@ enum class BufferSampleRange : int32_t {
+   kLimitedRange,
+ };
+ 
++/* h96: SDR is everything that is not HDR, BT.709, sRGB or BT.601 make no difference here */
++enum class BufferTransfer : int32_t {
++  kUndefined,
++  kSdr,
++  kPq,
++  kHlg,
++};
++
+ enum class BufferBlendMode : int32_t {
+   kUndefined,
+   kNone,
+@@ -53,5 +61,6 @@ struct BufferInfo {
+ 
+   BufferColorSpace color_space;
+   BufferSampleRange sample_range;
++  BufferTransfer transfer;
+   BufferBlendMode blend_mode;
+ };
+diff --git a/drm/DrmPlane.cpp b/drm/DrmPlane.cpp
+index dbb5ad6..d9a7b54 100644
+--- a/drm/DrmPlane.cpp
++++ b/drm/DrmPlane.cpp
+@@ -143,6 +143,17 @@ int DrmPlane::Init() {
+                                          BufferSampleRange::kLimitedRange,
+                                          color_range_enum_map_);
+     }
++
++    /* h96: kernel patch 0085 */
++    if (GetPlaneProperty("TRANSFER_FUNCTION", transfer_property_,
++                         Presence::kOptional)) {
++      transfer_property_.AddEnumToMap("SDR", BufferTransfer::kSdr,
++                                      transfer_enum_map_);
++      transfer_property_.AddEnumToMap("PQ", BufferTransfer::kPq,
++                                      transfer_enum_map_);
++      transfer_property_.AddEnumToMap("HLG", BufferTransfer::kHlg,
++                                      transfer_enum_map_);
++    }
+   }
+ 
+   return 0;
+@@ -298,15 +309,32 @@ auto DrmPlane::AtomicSetState(drmModeAtomicReq &pset, LayerData &layer,
+     return -EINVAL;
+   }
+ 
+-  if (color_encoding_enum_map_.count(layer.bi->color_space) != 0 &&
++  /* h96: the plane keeps its properties. A picture without a description must not
++   * get the one of the video before it. */
++  auto color_space = layer.bi->color_space;
++  if (color_encoding_enum_map_.count(color_space) == 0)
++    color_space = BufferColorSpace::kItuRec709;
++  auto sample_range = layer.bi->sample_range;
++  if (color_range_enum_map_.count(sample_range) == 0)
++    sample_range = BufferSampleRange::kLimitedRange;
++  auto transfer = layer.bi->transfer;
++  if (transfer_enum_map_.count(transfer) == 0)
++    transfer = BufferTransfer::kSdr;
++
++  if (color_encoding_enum_map_.count(color_space) != 0 &&
+       !color_encoding_propery_
+-           .AtomicSet(pset, color_encoding_enum_map_[layer.bi->color_space])) {
++           .AtomicSet(pset, color_encoding_enum_map_[color_space])) {
+     return -EINVAL;
+   }
+ 
+-  if (color_range_enum_map_.count(layer.bi->sample_range) != 0 &&
++  if (color_range_enum_map_.count(sample_range) != 0 &&
+       !color_range_property_
+-           .AtomicSet(pset, color_range_enum_map_[layer.bi->sample_range])) {
++           .AtomicSet(pset, color_range_enum_map_[sample_range])) {
++    return -EINVAL;
++  }
++
++  if (transfer_enum_map_.count(transfer) != 0 &&
++      !transfer_property_.AtomicSet(pset, transfer_enum_map_[transfer])) {
+     return -EINVAL;
+   }
+ 
+diff --git a/drm/DrmPlane.h b/drm/DrmPlane.h
+index c26a3cc..167ad1a 100644
+--- a/drm/DrmPlane.h
++++ b/drm/DrmPlane.h
+@@ -47,6 +47,10 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
+ 
+   bool IsFormatSupported(uint32_t format) const;
+   bool HasNonRgbFormat() const;
++  /* h96: the kernel can show an HDR video on this plane, on any screen */
++  bool CanConvertHdr() const {
++    return !transfer_enum_map_.empty();
++  }
+ 
+   auto AtomicSetState(drmModeAtomicReq &pset, LayerData &layer, uint32_t zpos,
+                       uint32_t crtc_id) -> int;
+@@ -92,10 +96,12 @@ class DrmPlane : public PipelineBindable<DrmPlane> {
+   DrmProperty in_fence_fd_property_;
+   DrmProperty color_encoding_propery_;
+   DrmProperty color_range_property_;
++  DrmProperty transfer_property_;
+ 
+   std::map<BufferBlendMode, uint64_t> blending_enum_map_;
+   std::map<BufferColorSpace, uint64_t> color_encoding_enum_map_;
+   std::map<BufferSampleRange, uint64_t> color_range_enum_map_;
++  std::map<BufferTransfer, uint64_t> transfer_enum_map_;
+   std::map<LayerTransform, uint64_t> transform_enum_map_;
+ };
+ }  // namespace android
+diff --git a/hwc2_device/HwcDisplay.cpp b/hwc2_device/HwcDisplay.cpp
+index 6182488..07fdb9e 100644
+--- a/hwc2_device/HwcDisplay.cpp
++++ b/hwc2_device/HwcDisplay.cpp
+@@ -614,6 +614,23 @@ HWC2::Error HwcDisplay::GetDozeSupport(int32_t *support) {
+   return HWC2::Error::None;
+ }
+ 
++/*
++ * h96: an HDR video is shown on every screen, the kernel converts it while it is
++ * on its way (patch 0085). If we do not say that, SurfaceFlinger lets the GPU do
++ * it, and that has not enough memory bandwidth for it.
++ */
++bool HwcDisplay::CanConvertHdr() {
++  if (IsInHeadlessMode() ||
++      !property_get_bool("persist.vendor.h96.hdr", true)) {
++    return false;
++  }
++  for (const auto &plane : GetPipe().GetUsablePlanes()) {
++    if (plane->Get()->CanConvertHdr())
++      return true;
++  }
++  return false;
++}
++
+ HWC2::Error HwcDisplay::GetHdrCapabilities(uint32_t *num_types,
+                                            int32_t * /*types*/,
+                                            float * /*max_luminance*/,
+diff --git a/hwc2_device/HwcDisplay.h b/hwc2_device/HwcDisplay.h
+index bf1a687..2a80b58 100644
+--- a/hwc2_device/HwcDisplay.h
++++ b/hwc2_device/HwcDisplay.h
+@@ -136,6 +136,7 @@ class HwcDisplay {
+   HWC2::Error GetDisplayVsyncPeriod(uint32_t *outVsyncPeriod);
+ 
+   HWC2::Error GetDozeSupport(int32_t *support);
++  bool CanConvertHdr();
+   HWC2::Error GetHdrCapabilities(uint32_t *num_types, int32_t *types,
+                                  float *max_luminance,
+                                  float *max_average_luminance,
+diff --git a/hwc2_device/HwcLayer.cpp b/hwc2_device/HwcLayer.cpp
+index f858e04..a33179b 100644
+--- a/hwc2_device/HwcLayer.cpp
++++ b/hwc2_device/HwcLayer.cpp
+@@ -46,6 +46,9 @@ void HwcLayer::SetLayerProperties(const LayerProperties& layer_properties) {
+   if (layer_properties.sample_range) {
+     sample_range_ = layer_properties.sample_range.value();
+   }
++  if (layer_properties.transfer) {
++    transfer_ = layer_properties.transfer.value();
++  }
+   if (layer_properties.composition_type) {
+     sf_type_ = layer_properties.composition_type.value();
+     requested_type_ = sf_type_;
+@@ -277,6 +280,9 @@ void HwcLayer::PopulateLayerData() {
+   if (sample_range_ != BufferSampleRange::kUndefined) {
+     layer_data_.bi->sample_range = sample_range_;
+   }
++  if (transfer_ != BufferTransfer::kUndefined) {
++    layer_data_.bi->transfer = transfer_;
++  }
+ }
+ 
+ /* SwapChain Cache */
+diff --git a/hwc2_device/HwcLayer.h b/hwc2_device/HwcLayer.h
+index 968a79e..cd4e2c6 100644
+--- a/hwc2_device/HwcLayer.h
++++ b/hwc2_device/HwcLayer.h
+@@ -38,6 +38,7 @@ class HwcLayer {
+     std::optional<BufferBlendMode> blend_mode;
+     std::optional<BufferColorSpace> color_space;
+     std::optional<BufferSampleRange> sample_range;
++    std::optional<BufferTransfer> transfer;
+     std::optional<HWC2::Composition> composition_type;
+     std::optional<hwc_rect_t> display_frame;
+     std::optional<float> alpha;
+@@ -128,6 +129,7 @@ class HwcLayer {
+    */
+   BufferColorSpace color_space_{};
+   BufferSampleRange sample_range_{};
++  BufferTransfer transfer_{};
+   BufferBlendMode blend_mode_{};
+   buffer_handle_t buffer_handle_{};
+   bool buffer_handle_updated_{};
+diff --git a/hwc3/ComposerClient.cpp b/hwc3/ComposerClient.cpp
+index b8128f0..34dfe88 100644
+--- a/hwc3/ComposerClient.cpp
++++ b/hwc3/ComposerClient.cpp
+@@ -25,6 +25,7 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#include <aidl/android/hardware/graphics/common/Hdr.h>
+ #include <aidl/android/hardware/graphics/common/Transform.h>
+ #include <aidl/android/hardware/graphics/composer3/ClientTarget.h>
+ #include <aidl/android/hardware/graphics/composer3/Composition.h>
+@@ -89,6 +90,24 @@ std::optional<BufferBlendMode> AidlToBlendMode(
+   }
+ }
+ 
++std::optional<BufferTransfer> AidlToTransfer(
++    const std::optional<ParcelableDataspace>& dataspace) {
++  if (!dataspace) {
++    return std::nullopt;
++  }
++
++  int32_t transfer = static_cast<int32_t>(dataspace->dataspace) &
++                     static_cast<int32_t>(common::Dataspace::TRANSFER_MASK);
++  switch (transfer) {
++    case static_cast<int32_t>(common::Dataspace::TRANSFER_ST2084):
++      return BufferTransfer::kPq;
++    case static_cast<int32_t>(common::Dataspace::TRANSFER_HLG):
++      return BufferTransfer::kHlg;
++    default:
++      return BufferTransfer::kSdr;
++  }
++}
++
+ std::optional<BufferColorSpace> AidlToColorSpace(
+     const std::optional<ParcelableDataspace>& dataspace) {
+   if (!dataspace) {
+@@ -108,6 +127,11 @@ std::optional<BufferColorSpace> AidlToColorSpace(
+     case static_cast<int32_t>(common::Dataspace::STANDARD_BT2020):
+     case static_cast<int32_t>(
+         common::Dataspace::STANDARD_BT2020_CONSTANT_LUMINANCE):
++      /* h96: MediaCodec calls every 4K video BT.2020 that does not say what it is
++       * (ColorUtils::setDefaultPlatformColorAspectsIfNeeded). Without HDR that is
++       * as good as always wrong. */
++      if (AidlToTransfer(dataspace) == BufferTransfer::kSdr)
++        return BufferColorSpace::kItuRec709;
+       return BufferColorSpace::kItuRec2020;
+     case static_cast<int32_t>(common::Dataspace::UNKNOWN):
+       return BufferColorSpace::kUndefined;
+@@ -576,6 +600,7 @@ void ComposerClient::DispatchLayerCommand(int64_t display_id,
+   properties.blend_mode = AidlToBlendMode(command.blendMode);
+   properties.color_space = AidlToColorSpace(command.dataspace);
+   properties.sample_range = AidlToSampleRange(command.dataspace);
++  properties.transfer = AidlToTransfer(command.dataspace);
+   properties.composition_type = AidlToCompositionType(command.composition);
+   properties.display_frame = AidlToRect(command.displayFrame);
+   properties.alpha = AidlToAlpha(command.planeAlpha);
+@@ -973,8 +998,15 @@ ndk::ScopedAStatus ComposerClient::getHdrCapabilities(int64_t display_id,
+     return ToBinderStatus(hwc3::Error::kBadDisplay);
+   }
+ 
+-  /* No HDR capabilities */
+   caps->types.clear();
++  if (display->CanConvertHdr()) {
++    caps->types = {common::Hdr::HDR10, common::Hdr::HLG};
++    /* What SurfaceFlinger takes for a screen that says nothing. It is only used
++     * for what the GPU draws. */
++    caps->maxLuminance = 500.0F;
++    caps->maxAverageLuminance = 500.0F;
++    caps->minLuminance = 0.0F;
++  }
+   return ndk::ScopedAStatus::ok();
+ }
+ 

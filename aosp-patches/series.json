@@ -191,6 +191,34 @@
       "apply_in": "frameworks/native",
       "status": "active",
       "note": "exported 2026-10-10 from the maintainer's tree, where it was applied but never committed"
+    },
+    {
+      "file": "0022-drm-hwcomposer-leave-out-a-transparent-ui.patch",
+      "project": "external/drm_hwcomposer",
+      "apply_in": "external/drm_hwcomposer",
+      "status": "active",
+      "note": "2026-12-26, after 0009, 0019 and 0020; a transparent player window costs a tenth of the memory bandwidth"
+    },
+    {
+      "file": "0023-drm-hwcomposer-interface-stays-at-1080p.patch",
+      "project": "external/drm_hwcomposer",
+      "apply_in": "external/drm_hwcomposer",
+      "status": "active",
+      "note": "2026-12-26, after 0022"
+    },
+    {
+      "file": "0024-drm-hwcomposer-colours-of-videos-and-HDR.patch",
+      "project": "external/drm_hwcomposer",
+      "apply_in": "external/drm_hwcomposer",
+      "status": "active",
+      "note": "2026-12-26, after 0023; needs the kernel patches 0084 and 0085, without them nothing changes"
+    },
+    {
+      "file": "0025-mesa3d-video-buffers-of-minigbm-as-textures.patch",
+      "project": "external/mesa3d",
+      "apply_in": "external/mesa3d",
+      "status": "active",
+      "note": "2026-12-26; before build/build-mesa.sh, that builds this tree"
     }
   ],
   "verification": "2026-10-10 against the maintainer's build tree (read-only): starting from android-15.0.0_r36, the overlay plus all 'active' patches plus 0003 reproduce every locally changed AOSP file byte for byte, except PhoneWindowManager.java, which differs by exactly the excluded patch 0012. A full AOSP build from these inputs was not run."
