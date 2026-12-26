@@ -21,8 +21,8 @@
 /dev/block/cache        /cache       ext4    noatime,nosuid,nodev,errors=remount-ro          wait,check
 /dev/block/misc         /misc        emmc    defaults                                   defaults
 
-# ZRAM. У стоковой прошивки было 500 МиБ; здесь 512 МиБ (фактическая память платы — 2 ГиБ).
-/dev/block/zram0        none         swap    defaults                                   zramsize=536870912
+# ZRAM. У стоковой прошивки было 500 МиБ; здесь 1 ГиБ (фактическая память платы — 2 ГиБ), см. init.h96proplus.rc.
+/dev/block/zram0        none         swap    defaults                                   zramsize=1073741824
 
 # SD-карта
 /devices/*.sd/mmc_host/sd*  auto     auto    defaults    voldmanaged=sdcard1:auto,noemulatedsd
