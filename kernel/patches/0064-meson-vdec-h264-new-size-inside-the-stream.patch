@@ -1,0 +1,193 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0064] meson-vdec: h264: a new size or new parameters inside the stream
+
+An adaptive player changes the quality without a new decoder. The firmware then starts from the
+beginning with free buffers, and three things went wrong:
+
+- numbers of old buffers that it had not read yet were still in its mailbox and in our list. It
+  released new buffers for them in the middle of their use: "Buffer 1 done but it doesn't exist
+  in m2m_ctx", and a picture was lost;
+- when only the parameters change and not the size, the session goes on with the same buffers.
+  For the firmware all of them are free, also those with pictures that the client has not looked
+  at yet. Now the driver waits until they are back;
+- the command that announces new parameter sets was reported as unknown.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_h264.c b/drivers/staging/media/meson/vdec/codec_h264.c
+index 6a7dc7d2a..d4f799397 100644
+--- a/drivers/staging/media/meson/vdec/codec_h264.c
++++ b/drivers/staging/media/meson/vdec/codec_h264.c
+@@ -328,6 +328,15 @@ static void codec_h264_resume(struct amvdec_session *sess)
+ 		return;
+ 	}
+ 
++	/*
++	 * h96 0064: the firmware starts with free buffers. Numbers it has not read yet are those
++	 * of old pictures: it would release new ones for them in the middle of their use, and
++	 * "Buffer 1 done but it doesn't exist in m2m_ctx" loses a picture.
++	 */
++	amvdec_reset_bufs_recycle(sess);
++	amvdec_write_dos(core, AV_SCRATCH_7, 0);
++	amvdec_write_dos(core, AV_SCRATCH_8, 0);
++
+ 	/* Address to store the references' MVs */
+ 	amvdec_write_dos(core, AV_SCRATCH_1, h264->ref_paddr);
+ 	/* End of ref MV */
+@@ -485,6 +494,7 @@ static irqreturn_t codec_h264_threaded_isr(struct amvdec_session *sess)
+ 		dev_err(core->dev, "Unsupported video height: %u\n", size);
+ 		goto abort;
+ 	case 0: /* Unused but not worth printing for */
++	case 3: /* h96 0064: the parameter sets change, nothing to be done yet */
+ 	case 9:
+ 		break;
+ 	default:
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index 5d8a4514a..ae2165106 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -505,8 +505,12 @@ vdec_queue_recycle(struct amvdec_session *sess, struct vb2_buffer *vb)
+ 		return;
+ 	new_buf->vb = vb;
+ 
++	/* h96 0064: buf_output under the lock, see amvdec_reset_bufs_recycle() */
+ 	mutex_lock(&sess->bufs_recycle_lock);
+-	list_add_tail(&new_buf->list, &sess->bufs_recycle);
++	if (sess->buf_output[vb->index])
++		list_add_tail(&new_buf->list, &sess->bufs_recycle);
++	else
++		kfree(new_buf);
+ 	mutex_unlock(&sess->bufs_recycle_lock);
+ }
+ 
+@@ -853,16 +857,6 @@ static void vdec_reset_timestamps(struct amvdec_session *sess)
+ 	}
+ }
+ 
+-static void vdec_reset_bufs_recycle(struct amvdec_session *sess)
+-{
+-	struct amvdec_buffer *tmp, *n;
+-
+-	list_for_each_entry_safe(tmp, n, &sess->bufs_recycle, list) {
+-		list_del(&tmp->list);
+-		kfree(tmp);
+-	}
+-}
+-
+ static void vdec_stop_streaming(struct vb2_queue *q)
+ {
+ 	struct amvdec_session *sess = vb2_get_drv_priv(q);
+@@ -912,7 +906,7 @@ static void vdec_stop_streaming(struct vb2_queue *q)
+ 		dma_free_coherent(sess->core->dev, sess->vififo_size,
+ 				  sess->vififo_vaddr, sess->vififo_paddr);
+ 		vdec_reset_timestamps(sess);
+-		vdec_reset_bufs_recycle(sess);
++		amvdec_reset_bufs_recycle(sess);
+ 
+ 		/*
+ 		 * Poryadok vazhen: snachala ubiraem sessiyu iz core->cur_sess,
+@@ -964,6 +958,12 @@ static void vdec_stop_streaming(struct vb2_queue *q)
+ 		if (sess->status >= STATUS_RUNNING && codec_ops->drain)
+ 			codec_ops->drain(sess);
+ 
++		/*
++		 * h96 0064: a new size inside the stream comes through here, and the client frees
++		 * the buffers that the list points to.
++		 */
++		amvdec_reset_bufs_recycle(sess);
++
+ 		while ((buf = v4l2_m2m_dst_buf_remove(sess->m2m_ctx)))
+ 			v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
+ 
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index 638c96ce5..2ef5a118c 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -899,6 +899,65 @@ void amvdec_picture_begins(struct amvdec_session *sess, u32 offset)
+ }
+ EXPORT_SYMBOL_GPL(amvdec_picture_begins);
+ 
++/*
++ * h96 0064: forget the buffers on their way back to the firmware. For the time after the reset
++ * of buf_output[]: then no late QBUF can add another one.
++ */
++void amvdec_reset_bufs_recycle(struct amvdec_session *sess)
++{
++	struct amvdec_buffer *tmp, *n;
++
++	mutex_lock(&sess->bufs_recycle_lock);
++	list_for_each_entry_safe(tmp, n, &sess->bufs_recycle, list) {
++		list_del(&tmp->list);
++		kfree(tmp);
++	}
++	mutex_unlock(&sess->bufs_recycle_lock);
++}
++EXPORT_SYMBOL_GPL(amvdec_reset_bufs_recycle);
++
++/* h96 0064: how many pictures the client has not given back */
++static unsigned int amvdec_pictures_out(struct amvdec_session *sess)
++{
++	struct vb2_queue *q = v4l2_m2m_get_dst_vq(sess->m2m_ctx);
++	unsigned int i, out = 0;
++
++	for (i = 0; i < sess->num_dst_bufs && i < 32; i++) {
++		struct vb2_buffer *vb = vb2_get_buffer(q, i);
++
++		if (vb && sess->buf_output[i] && vb->state != VB2_BUF_STATE_ACTIVE)
++			out++;
++	}
++	return out;
++}
++
++/*
++ * h96 0064: a firmware that is told by number which buffers are free (H.264) starts from the
++ * beginning when the parameters of the stream change: every buffer is free for it, also one with
++ * a picture that the client has not looked at yet. So wait for the client as long as it gives
++ * pictures back. If it keeps one for good, the stream must not stand still for that: go on after
++ * a second without any.
++ *
++ * Returns false when the stream is being stopped, the hardware is not to be touched then.
++ */
++static bool amvdec_wait_for_client(struct amvdec_session *sess)
++{
++	unsigned long since = jiffies;
++	unsigned int out, before = UINT_MAX;
++
++	while ((out = amvdec_pictures_out(sess)) &&
++	       time_before(jiffies, since + HZ) && !READ_ONCE(sess->stopping)) {
++		if (out < before)
++			since = jiffies;
++		before = out;
++
++		/* the end of the stream is recognized by the time without pictures */
++		sess->last_dst_jiffies = jiffies;
++		usleep_range(1000, 2000);
++	}
++	return !READ_ONCE(sess->stopping);
++}
++
+ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 		       u32 height, u32 dpb_size, u32 bitdepth)
+ {
+@@ -940,6 +999,9 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 	     * the stream with the new size here and the old, smaller buffers.
+ 	     */
+ 	    amvdec_capture_queue_fits(sess)) {
++		if (sess->fmt_out->codec_ops->recycle &&
++		    !amvdec_wait_for_client(sess))
++			return;
+ 		sess->fmt_out->codec_ops->resume(sess);
+ 		/*
+ 		 * h96 04.09.2026: geometriya NE izmenilas' i CAPTURE-ochered'
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.h b/drivers/staging/media/meson/vdec/vdec_helpers.h
+index b7d415893..729f7ad94 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -108,6 +108,8 @@ void amvdec_workspace_put(struct amvdec_core *core, void *vaddr, size_t size,
+ void amvdec_set_par_from_dar(struct amvdec_session *sess,
+ 			     u32 dar_num, u32 dar_den);
+ 
++void amvdec_reset_bufs_recycle(struct amvdec_session *sess);
++
+ /**
+  * amvdec_src_change() - Notify new resolution/DPB size to the core
+  *

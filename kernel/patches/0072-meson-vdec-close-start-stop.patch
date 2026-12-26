@@ -1,0 +1,374 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0072] meson-vdec: close, start and stop without loose ends
+
+Found by a review, all of them older than this series and most of them in upstream as well:
+
+- closing the file freed the session while the worker that feeds the decoder could still be
+  scheduled. And without the lock it went on feeding while the decoder was being switched off:
+  that is what happens when a player is killed;
+- VIDIOC_S_FMT could change the codec of a running session. The interrupts, and in the end the
+  stop, then went to the wrong decoder;
+- when the start of an H.264 session failed for lack of memory, the next attempt freed the same
+  memory again. A failed start leaves nothing behind now, and the worker cannot touch the
+  registers of a decoder that is off;
+- V4L2_DEC_CMD_STOP and START looked at the state of the queues without the lock;
+- a STREAMOFF of the OUTPUT queue alone, while a new size was waiting for an answer, stopped the
+  decoder for good. So did a STREAMON with the buffers the client already had;
+- a failed STREAMON took the buffers of the other queue along;
+- V4L2_DEC_CMD_STOP waited until the decoder had been silent for 50 ms. The client could not
+  fetch its last pictures in the meantime;
+- the control handler of every opened file was lost, and with it the workspace of an HEVC session
+  that could not be started.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc.c b/drivers/staging/media/meson/vdec/codec_hevc.c
+index 40b6e174d..a7ac3af9a 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -691,7 +691,7 @@ static int codec_hevc_start(struct amvdec_session *sess)
+ 					     &hevc->aux_paddr, GFP_KERNEL);
+ 	if (!hevc->aux_vaddr) {
+ 		ret = -ENOMEM;
+-		goto free_hevc;
++		goto free_workspace;
+ 	}
+ 
+ 	amvdec_write_dos(core, HEVC_AUX_ADR, hevc->aux_paddr);
+@@ -702,6 +702,9 @@ static int codec_hevc_start(struct amvdec_session *sess)
+ 
+ 	return 0;
+ 
++free_workspace:
++	amvdec_workspace_put(core, hevc->workspace_vaddr, SIZE_WORKSPACE,
++			     hevc->workspace_paddr);
+ free_hevc:
+ 	kfree(hevc);
+ 	return ret;
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index 269e99e39..41f69fe20 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -607,6 +607,7 @@ static int vdec_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
+ 			}
+ 
+ 			process_num_buffers(q, sess, num_buffers, false);
++			sess->changed_format = 1;
+ 			break;
+ 		}
+ 
+@@ -636,12 +637,13 @@ static int vdec_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
+ 		}
+ 
+ 		process_num_buffers(q, sess, num_buffers, true);
++		/* h96 0072: not for the OUTPUT queue, it says nothing about the pictures */
++		sess->changed_format = 1;
+ 		break;
+ 	default:
+ 		return -EINVAL;
+ 	}
+ 
+-	sess->changed_format = 1;
+ 	return 0;
+ }
+ 
+@@ -815,8 +817,6 @@ static int vdec_session_start(struct amvdec_session *sess)
+ 	}
+ 
+ 	vdec_eos_reset(sess);
+-	sess->stopping = 0;
+-	sess->restart = 0;
+ 	sess->keyframe_found = 0;
+ 	sess->last_offset = 0;
+ 	sess->wrap_count = 0;
+@@ -827,28 +827,52 @@ static int vdec_session_start(struct amvdec_session *sess)
+ 	atomic_set(&sess->esparser_queued_bufs, 0);
+ 	v4l2_ctrl_s_ctrl(sess->ctrl_min_buf_capture, 1);
+ 
+-	ret = vdec_poweron(sess);
+-	if (ret) {
+-		dma_free_coherent(sess->core->dev, sess->vififo_size,
+-				  sess->vififo_vaddr, sess->vififo_paddr);
+-		return ret;
++	/* it sleeps until core->cur_sess is set */
++	if (vdec_codec_needs_recycle(sess)) {
++		sess->recycle_thread = kthread_run(vdec_recycle_thread, sess,
++						   "vdec_recycle");
++		if (IS_ERR(sess->recycle_thread)) {
++			ret = PTR_ERR(sess->recycle_thread);
++			sess->recycle_thread = NULL;
++			goto free_vififo;
++		}
+ 	}
+ 
++	ret = vdec_poweron(sess);
++	if (ret)
++		goto stop_thread;
++
+ 	sess->sequence_cap = 0;
+ 	sess->sequence_out = 0;
+-	if (vdec_codec_needs_recycle(sess))
+-		sess->recycle_thread = kthread_run(vdec_recycle_thread, sess,
+-						   "vdec_recycle");
+-
+ 	sess->status = STATUS_INIT;
+ 	core->cur_sess = sess;
+ 
++	/*
++	 * h96 0072: only now. If the start fails, esparser_queue_all_src() must not touch the
++	 * registers of a decoder that is off, the bus would hang.
++	 */
++	sess->restart = 0;
++	sess->stopping = 0;
++
+ 	if (!vdec_codec_needs_recycle(sess)) {
+ 		sess->stall_ticks = 0;
+ 		schedule_delayed_work(&sess->stall_work,
+ 				      msecs_to_jiffies(VDEC_STALL_TICK_MS));
+ 	}
+ 	return 0;
++
++stop_thread:
++	/* codec_ops->stop() has freed what this points to, and would do so again next time */
++	kfree(sess->priv);
++	sess->priv = NULL;
++	if (sess->recycle_thread) {
++		kthread_stop(sess->recycle_thread);
++		sess->recycle_thread = NULL;
++	}
++free_vififo:
++	dma_free_coherent(sess->core->dev, sess->vififo_size,
++			  sess->vififo_vaddr, sess->vififo_paddr);
++	return ret;
+ }
+ 
+ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+@@ -872,9 +896,16 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	if (!sess->streamon_out)
+ 		return 0;
+ 
++	/*
++	 * h96 0072: also with the buffers it had, if it has stopped the queue after
++	 * V4L2_EVENT_SOURCE_CHANGE and they are large enough. It was told that everything is fine
++	 * then, and nothing moved any more. Without that STREAMOFF it has not seen the event yet.
++	 */
+ 	if (sess->status == STATUS_NEEDS_RESUME &&
+ 	    q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+-	    sess->changed_format) {
++	    (sess->changed_format ||
++	     (sess->change_seen && amvdec_capture_queue_fits(sess)))) {
++		sess->changed_format = 1;
+ 		if (!amvdec_capture_queue_fits(sess)) {
+ 			dev_err(core->dev,
+ 				"h96: CAPTURE buffers for %ux%u do not fit the %ux%u stream\n",
+@@ -929,15 +960,16 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	return 0;
+ 
+ bufs_done:
+-	while ((buf = v4l2_m2m_src_buf_remove(sess->m2m_ctx)))
+-		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_QUEUED);
+-	while ((buf = v4l2_m2m_dst_buf_remove(sess->m2m_ctx)))
+-		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_QUEUED);
+-
+-	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
++	/* h96 0072: only those of this queue, the other one may be running */
++	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
++		while ((buf = v4l2_m2m_src_buf_remove(sess->m2m_ctx)))
++			v4l2_m2m_buf_done(buf, VB2_BUF_STATE_QUEUED);
+ 		sess->streamon_out = 0;
+-	else
++	} else {
++		while ((buf = v4l2_m2m_dst_buf_remove(sess->m2m_ctx)))
++			v4l2_m2m_buf_done(buf, VB2_BUF_STATE_QUEUED);
+ 		sess->streamon_cap = 0;
++	}
+ 
+ 	return ret;
+ }
+@@ -1062,7 +1094,9 @@ static void vdec_stop_streaming(struct vb2_queue *q)
+ 	if (sess->status == STATUS_RUNNING ||
+ 	    sess->status == STATUS_INIT ||
+ 	    (sess->status == STATUS_NEEDS_RESUME &&
+-	     (!sess->streamon_out || !sess->streamon_cap))) {
++	     /* h96 0072: without its stream there is nothing to go on with */
++	     (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ||
++	      !sess->streamon_out || !sess->streamon_cap))) {
+ 		vdec_session_stop(sess);
+ 	}
+ 
+@@ -1107,6 +1141,8 @@ static void vdec_stop_streaming(struct vb2_queue *q)
+ 			v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
+ 
+ 		sess->streamon_cap = 0;
++		if (sess->status == STATUS_NEEDS_RESUME)
++			sess->change_seen = 1;
+ 	}
+ }
+ 
+@@ -1266,9 +1302,8 @@ static int vdec_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
+ 	return 0;
+ }
+ 
+-static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
++static int __vdec_s_fmt(struct amvdec_session *sess, struct v4l2_format *f)
+ {
+-	struct amvdec_session *sess = file_to_amvdec_session(file);
+ 	struct v4l2_pix_format_mplane *pixmp = &f->fmt.pix_mp;
+ 	u32 num_formats = sess->core->platform->num_formats;
+ 	const struct amvdec_format *fmt_out;
+@@ -1327,6 +1362,26 @@ static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
+ 	return 0;
+ }
+ 
++/*
++ * h96 0072: not while there are buffers. A new codec in the middle of a session would send the
++ * interrupts, and in the end the stop, to the wrong decoder. The lock: VIDIOC_REQBUFS and
++ * STREAMON have only that one.
++ */
++static int vdec_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
++{
++	struct amvdec_session *sess = file_to_amvdec_session(file);
++	int ret = -EBUSY;
++
++	mutex_lock(&sess->lock);
++	if (!vb2_is_busy(v4l2_m2m_get_vq(sess->m2m_ctx, f->type)) &&
++	    (f->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ||
++	     !vb2_is_busy(v4l2_m2m_get_dst_vq(sess->m2m_ctx))))
++		ret = __vdec_s_fmt(sess, f);
++	mutex_unlock(&sess->lock);
++
++	return ret;
++}
++
+ static int vdec_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
+ {
+ 	struct amvdec_session *sess = file_to_amvdec_session(file);
+@@ -1383,7 +1438,6 @@ static int
+ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ {
+ 	struct amvdec_session *sess = file_to_amvdec_session(file);
+-	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
+ 	struct device *dev = sess->core->dev;
+ 	int ret;
+ 
+@@ -1391,13 +1445,18 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (!(sess->streamon_out & sess->streamon_cap))
+-		return 0;
++	/*
++	 * h96 0072: under the lock from here on. A VIDIOC_STREAMOFF in between frees everything
++	 * that the workers of a drain would then use. sess->stopping: the decoder is off, also
++	 * after a restart that has failed.
++	 */
++	mutex_lock(&sess->lock);
++	if (!sess->streamon_out || !sess->streamon_cap || sess->stopping)
++		goto unlock;
+ 
+ 	if (cmd->cmd == V4L2_DEC_CMD_START) {
+ 		cancel_delayed_work_sync(&sess->drain_work);
+ 		cancel_delayed_work_sync(&sess->eos_work);
+-		mutex_lock(&sess->lock);
+ 		v4l2_m2m_clear_state(sess->m2m_ctx);
+ 		/*
+ 		 * h96 0069: once the client has taken the buffer with V4L2_BUF_FLAG_LAST,
+@@ -1411,23 +1470,20 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ 		if (sess->eos_queued || sess->drain_done || sess->last_sent)
+ 			sess->restart = 1;
+ 		vdec_eos_reset(sess);
+-		mutex_unlock(&sess->lock);
+-		return 0;
++	} else if (cmd->cmd == V4L2_DEC_CMD_STOP) {
++		/*
++		 * h96 0069: a restart may be on its way, it takes the drain along.
++		 * h96 0072: no waiting for the decoder to become silent here, vdec_eos_work()
++		 * does that. The client could not fetch its last pictures in the meantime.
++		 */
++		dev_dbg(dev, "Received V4L2_DEC_CMD_STOP\n");
++		vdec_drain(sess);
++	} else {
++		ret = -EINVAL;	/* Should not happen */
+ 	}
+ 
+-	/* Should not happen */
+-	if (cmd->cmd != V4L2_DEC_CMD_STOP)
+-		return -EINVAL;
+-
+-	dev_dbg(dev, "Received V4L2_DEC_CMD_STOP\n");
+-
+-	/* h96 0069: under the lock, a restart may be on its way and takes the drain along */
+-	mutex_lock(&sess->lock);
+-	vdec_drain(sess);
++unlock:
+ 	mutex_unlock(&sess->lock);
+-	if (!codec_ops->drain && codec_ops->eos_sequence)
+-		vdec_wait_inactive(sess);
+-
+ 	return ret;
+ }
+ 
+@@ -1574,7 +1630,7 @@ static int vdec_open(struct file *file)
+ 
+ 	ret = vdec_init_ctrls(sess);
+ 	if (ret)
+-		goto err_m2m_release;
++		goto err_ctx_release;
+ 
+ 	sess->pixfmt_cap = formats[0].pixfmts_cap[0];
+ 	sess->fmt_out = &formats[0];
+@@ -1602,6 +1658,8 @@ static int vdec_open(struct file *file)
+ 
+ 	return 0;
+ 
++err_ctx_release:
++	v4l2_m2m_ctx_release(sess->m2m_ctx);
+ err_m2m_release:
+ 	v4l2_m2m_release(sess->m2m_dev);
+ err_free_sess:
+@@ -1613,10 +1671,22 @@ static int vdec_close(struct file *file)
+ {
+ 	struct amvdec_session *sess = file_to_amvdec_session(file);
+ 
++	/*
++	 * h96 0072: a client that is killed closes the file in the middle of everything. This
++	 * switches the decoder off, and without the lock esparser_queue_all_src() went on feeding
++	 * it at the same time. A worker that comes later finds sess->stopping, but the session
++	 * must still be there for that.
++	 */
++	mutex_lock(&sess->lock);
++	sess->stopping = 1;
+ 	v4l2_m2m_ctx_release(sess->m2m_ctx);
++	mutex_unlock(&sess->lock);
++	cancel_work_sync(&sess->esparser_queue_work);
++
+ 	v4l2_m2m_release(sess->m2m_dev);
+ 	v4l2_fh_del(&sess->fh, file);
+ 	v4l2_fh_exit(&sess->fh);
++	v4l2_ctrl_handler_free(&sess->ctrl_handler);
+ 
+ 	mutex_destroy(&sess->lock);
+ 	mutex_destroy(&sess->bufs_recycle_lock);
+diff --git a/drivers/staging/media/meson/vdec/vdec.h b/drivers/staging/media/meson/vdec/vdec.h
+index 1b8c46cc5..2e0c732ff 100644
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -344,6 +344,7 @@ struct amvdec_session {
+ 	u32 stream_width;
+ 	u32 stream_height;
+ 	unsigned int changed_format;
++	unsigned int change_seen;	/* h96 0072: CAPTURE was stopped after the event */
+ 
+ 	u8 canvas_alloc[MAX_CANVAS];
+ 	u32 canvas_num;
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index 9c1dd5814..eaf5674de 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -1027,6 +1027,7 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 	} else {
+ 		sess->status = STATUS_NEEDS_RESUME;
+ 		sess->changed_format = 0;
++		sess->change_seen = 0;
+ 	}
+ 
+ 	sess->width = width;

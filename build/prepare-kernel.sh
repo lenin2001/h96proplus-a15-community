@@ -31,8 +31,8 @@ PY
 while read -r method step a b; do
     case "$method" in
         git-am)  $G am -q "$PDIR/$a" ;;
-        apply)   git apply --check "$PDIR/$a" && git apply "$PDIR/$a" && $G commit -qam "h96 step $step: $a" ;;
-        reverse) git apply --check -R "$PDIR/$a" && git apply -R "$PDIR/$a" && $G commit -qam "h96 step $step: revert $a" ;;
+        apply)   git apply --index "$PDIR/$a" && $G commit -qm "h96 step $step: $a" ;;
+        reverse) git apply --index -R "$PDIR/$a" && $G commit -qm "h96 step $step: revert $a" ;;
         copy)    mkdir -p "$(dirname "$b")" && cp "$PDIR/$a" "$b" && git add -f "$b" && $G commit -qm "h96 step $step: add $b" ;;
         *)       echo "unknown method $method" >&2; exit 1 ;;
     esac

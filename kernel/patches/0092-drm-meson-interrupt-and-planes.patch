@@ -1,0 +1,216 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0092] drm/meson: the interrupt and the planes at the same time
+
+The planes only note what they want to have in the registers, the interrupt of the next picture writes
+it. Nothing kept the two apart:
+
+- the event "your picture is on the screen" was handed over before the planes. When the interrupt came
+  in between, the client heard it one picture too early, and the decoder could write into the buffer
+  that was still shown;
+- after such an early event the next commit can meet the interrupt that is just writing the registers:
+  half of them from one picture and half from the next, or a plane that was switched off and comes on
+  again with a buffer that is no longer there.
+
+Hand over the event together with the planes, keep the lock while the registers are written and while a
+plane is switched off, and send only the event that belongs to what has been written.
+
+Found by review. The moment is short, nobody has seen it happen.
+
+---
+diff --git a/drivers/gpu/drm/meson/meson_crtc.c b/drivers/gpu/drm/meson/meson_crtc.c
+index b1fceaa44..92f4e9620 100644
+--- a/drivers/gpu/drm/meson/meson_crtc.c
++++ b/drivers/gpu/drm/meson/meson_crtc.c
+@@ -201,45 +201,38 @@ static void meson_crtc_atomic_disable(struct drm_crtc *crtc,
+ 	}
+ }
+ 
+-static void meson_crtc_atomic_begin(struct drm_crtc *crtc,
+-				    struct drm_atomic_state *state)
+-{
+-	struct meson_crtc *meson_crtc = to_meson_crtc(crtc);
+-	unsigned long flags;
+-
+-	if (crtc->state->event) {
+-		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
+-
+-		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+-		meson_crtc->event = crtc->state->event;
+-		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+-		crtc->state->event = NULL;
+-	}
+-}
+-
+ static void meson_crtc_atomic_flush(struct drm_crtc *crtc,
+ 				    struct drm_atomic_state *state)
+ {
+ 	struct meson_crtc *meson_crtc = to_meson_crtc(crtc);
+ 	struct meson_drm *priv = meson_crtc->priv;
++	struct drm_pending_vblank_event *event = crtc->state->event;
+ 	unsigned long flags;
+ 
+-	/* h96 0085: whoever sees this sees everything that the planes have written before */
++	if (event)
++		WARN_ON(drm_crtc_vblank_get(crtc) != 0);
++
++	/*
++	 * h96 0092: the event together with the planes. Before them, an interrupt in between told
++	 * the client that its picture was on the screen, and the one before it was free to be
++	 * written again, although that one was still shown.
++	 */
+ 	spin_lock_irqsave(&priv->drm->event_lock, flags);
+-	priv->viu.osd1_commit = true;
+-	priv->viu.vd1_commit = true;
++	priv->viu.osd1_commit = priv->viu.osd1_enabled;
++	priv->viu.vd1_commit = priv->viu.vd1_enabled;
++	if (event)
++		meson_crtc->event = event;
+ 	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
++	crtc->state->event = NULL;
+ }
+ 
+ static const struct drm_crtc_helper_funcs meson_crtc_helper_funcs = {
+-	.atomic_begin	= meson_crtc_atomic_begin,
+ 	.atomic_flush	= meson_crtc_atomic_flush,
+ 	.atomic_enable	= meson_crtc_atomic_enable,
+ 	.atomic_disable	= meson_crtc_atomic_disable,
+ };
+ 
+ static const struct drm_crtc_helper_funcs meson_g12a_crtc_helper_funcs = {
+-	.atomic_begin	= meson_crtc_atomic_begin,
+ 	.atomic_flush	= meson_crtc_atomic_flush,
+ 	.atomic_enable	= meson_g12a_crtc_atomic_enable,
+ 	.atomic_disable	= meson_g12a_crtc_atomic_disable,
+@@ -317,23 +310,20 @@ static void meson_g12a_crtc_enable_vd1(struct meson_drm *priv)
+ 
+ /*
+  * h96 0085: is there a new picture for the video plane? The way through the VPP has to change together
+- * with the first picture of an HDR video, so this is decided once for both, and with the lock: a
++ * with the first picture of an HDR video, so this is decided once for both. Called with the lock: a
+  * commit may arrive on another CPU meanwhile. The UI's plane may just be loading its tables as well,
+  * see meson_viu_osd1_reset().
+  */
+ static bool meson_crtc_new_video_picture(struct meson_drm *priv)
+ {
+ 	const struct meson_hdr_curve *hdr = NULL;
+-	unsigned long flags;
+ 	bool picture;
+ 
+-	spin_lock_irqsave(&priv->drm->event_lock, flags);
+ 	picture = priv->viu.vd1_enabled && priv->viu.vd1_commit;
+ 	if (picture)
+ 		hdr = priv->viu.vd1_hdr;
+ 	if ((picture || !priv->viu.vd1_enabled) && hdr != priv->viu.hdr)
+ 		meson_hdr_set(priv, hdr);
+-	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
+ 
+ 	return picture;
+ }
+@@ -342,7 +332,14 @@ void meson_crtc_irq(struct meson_drm *priv)
+ {
+ 	struct meson_crtc *meson_crtc = to_meson_crtc(priv->crtc);
+ 	unsigned long flags;
+-	bool video_picture;
++	struct drm_pending_vblank_event *event = NULL;
++	bool video_picture, vsync;
++
++	/*
++	 * h96 0092: from here to the last register nobody may change what is written, or switch a
++	 * plane off that is switched on again below.
++	 */
++	spin_lock_irqsave(&priv->drm->event_lock, flags);
+ 
+ 	video_picture = meson_crtc_new_video_picture(priv);
+ 
+@@ -420,7 +417,7 @@ void meson_crtc_irq(struct meson_drm *priv)
+ 	}
+ 
+ 	/* Update the VD1 registers */
+-	if (priv->viu.vd1_enabled && video_picture) {
++	if (video_picture) {
+ 		if (priv->viu.vd1_matrix != priv->viu.vd1_matrix_set) {
+ 			meson_vpp_set_matrix(priv, MESON_VPP_MATRIX_VD1,
+ 					     priv->viu.vd1_matrix);
+@@ -694,18 +691,26 @@ void meson_crtc_irq(struct meson_drm *priv)
+ 		priv->viu.vd1_commit = false;
+ 	}
+ 
+-	if (meson_crtc->vsync_disabled)
++	/* h96 0092: only the event of what is in the registers now, not that of the next commit */
++	vsync = !meson_crtc->vsync_disabled;
++	if (vsync) {
++		event = meson_crtc->event;
++		meson_crtc->event = NULL;
++	}
++
++	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
++
++	if (!vsync)
+ 		return;
+ 
+ 	drm_crtc_handle_vblank(priv->crtc);
+ 
+-	spin_lock_irqsave(&priv->drm->event_lock, flags);
+-	if (meson_crtc->event) {
+-		drm_crtc_send_vblank_event(priv->crtc, meson_crtc->event);
++	if (event) {
++		spin_lock_irqsave(&priv->drm->event_lock, flags);
++		drm_crtc_send_vblank_event(priv->crtc, event);
+ 		drm_crtc_vblank_put(priv->crtc);
+-		meson_crtc->event = NULL;
++		spin_unlock_irqrestore(&priv->drm->event_lock, flags);
+ 	}
+-	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
+ }
+ 
+ int meson_crtc_create(struct meson_drm *priv)
+diff --git a/drivers/gpu/drm/meson/meson_overlay.c b/drivers/gpu/drm/meson/meson_overlay.c
+index 4513046df..91eb0e852 100644
+--- a/drivers/gpu/drm/meson/meson_overlay.c
++++ b/drivers/gpu/drm/meson/meson_overlay.c
+@@ -859,9 +859,13 @@ static void meson_overlay_atomic_disable(struct drm_plane *plane,
+ {
+ 	struct meson_overlay *meson_overlay = to_meson_overlay(plane);
+ 	struct meson_drm *priv = meson_overlay->priv;
++	unsigned long flags;
+ 
+ 	DRM_DEBUG_DRIVER("\n");
+ 
++	/* h96 0092: not while the interrupt is switching it on */
++	spin_lock_irqsave(&priv->drm->event_lock, flags);
++
+ 	priv->viu.vd1_enabled = false;
+ 
+ 	/* Disable VD1 */
+@@ -874,6 +878,7 @@ static void meson_overlay_atomic_disable(struct drm_plane *plane,
+ 		writel_bits_relaxed(VPP_VD1_POSTBLEND | VPP_VD1_PREBLEND, 0,
+ 				    priv->io_base + _REG(VPP_MISC));
+ 
++	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
+ }
+ 
+ static const struct drm_plane_helper_funcs meson_overlay_helper_funcs = {
+diff --git a/drivers/gpu/drm/meson/meson_plane.c b/drivers/gpu/drm/meson/meson_plane.c
+index f8d0e0874..d67476e21 100644
+--- a/drivers/gpu/drm/meson/meson_plane.c
++++ b/drivers/gpu/drm/meson/meson_plane.c
+@@ -402,6 +402,10 @@ static void meson_plane_atomic_disable(struct drm_plane *plane,
+ {
+ 	struct meson_plane *meson_plane = to_meson_plane(plane);
+ 	struct meson_drm *priv = meson_plane->priv;
++	unsigned long flags;
++
++	/* h96 0092: not while the interrupt is switching it on */
++	spin_lock_irqsave(&priv->drm->event_lock, flags);
+ 
+ 	if (priv->afbcd.ops) {
+ 		priv->afbcd.ops->reset(priv);
+@@ -418,6 +422,8 @@ static void meson_plane_atomic_disable(struct drm_plane *plane,
+ 
+ 	meson_plane->enabled = false;
+ 	priv->viu.osd1_enabled = false;
++
++	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
+ }
+ 
+ static const struct drm_plane_helper_funcs meson_plane_helper_funcs = {

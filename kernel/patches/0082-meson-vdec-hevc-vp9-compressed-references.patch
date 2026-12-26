@@ -1,0 +1,1077 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0082] meson-vdec: hevc, vp9: compressed references for 4K, from a pool of their own
+
+The core can write every picture twice: compressed, for its own references, and as NV12 for the
+client. The driver did that for 10 bits only, where it has to. For 4K at 60 pictures per second it
+pays off with 8 bits as well: a picture of a YouTube stream costs 28 to 42 MB of the memory's
+bandwidth then instead of 43 to 50.
+
+There was one compressed buffer for each CAPTURE buffer, 12.5 MB each at 4K, 275 MB for 22 of them.
+Nobody needs that many. Now the compressed buffers, and with them the motion vectors and the entries
+in the reference table, come from a small pool: as many as the stream can keep (VP9: 8 references,
+the current picture and the one before it; HEVC: what the level allows for the size, plus 2). If a
+stream keeps more than it should, the pool grows.
+
+The CAPTURE buffer is only the output now. It can go back to the client and be written again while
+the picture is still a reference, so fewer of them are needed: V4L2_CID_MIN_BUFFERS_FOR_CAPTURE says
+10 (HEVC 8) instead of 16 for such streams.
+
+VP9 can show a picture again that it has shown before. For that its CAPTURE buffer must still have
+it, so the buffers of such pictures are written again only when there is no other one.
+
+Which streams: 10 bits as before, 8 bits above 1920x1088 on GXL and GXM. Smaller ones and other
+chips work as before.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc.c b/drivers/staging/media/meson/vdec/codec_hevc.c
+index 7fc262bb5..3cbc9da62 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -220,6 +220,7 @@ enum slice_type {
+ struct hevc_frame {
+ 	struct list_head list;
+ 	struct vb2_v4l2_buffer *vbuf;
++	unsigned int slot;	/* h96 0082: see struct codec_hevc_slot */
+ 	u32 offset;
+ 	u32 poc;
+ 
+@@ -529,7 +530,7 @@ static void codec_hevc_free_frame(struct codec_hevc *hevc,
+ 				  struct hevc_frame *frame)
+ {
+ 	list_del(&frame->list);
+-	codec_hevc_put_buf(&hevc->common, frame->vbuf->vb2_buf.index);
++	codec_hevc_put_buf(&hevc->common, frame->slot);
+ 	kfree(frame);
+ }
+ 
+@@ -591,7 +592,7 @@ codec_hevc_setup_workspace(struct amvdec_session *sess,
+ 	amvdec_write_dos(core, HEVC_PPS_BUFFER, wkaddr + PPS_OFFSET);
+ 	amvdec_write_dos(core, HEVC_SAO_UP, wkaddr + SAO_UP_OFFSET);
+ 
+-	if (codec_hevc_use_mmu(revision, sess->pixfmt_cap, hevc->is_10bit)) {
++	if (codec_hevc_use_mmu(revision, &hevc->common)) {
+ 		amvdec_write_dos(core, HEVC_SAO_MMU_VH0_ADDR,
+ 				 wkaddr + MMU_VBH_OFFSET);
+ 		amvdec_write_dos(core, HEVC_SAO_MMU_VH1_ADDR,
+@@ -866,7 +867,8 @@ static int codec_hevc_prepare_new_frame(struct amvdec_session *sess)
+ 	 * as soon as the picture was shown, and later pictures may still be predicted
+ 	 * from it: the new one was written over their reference.
+ 	 */
+-	new_frame->vbuf = codec_hevc_get_buf(sess, &hevc->common);
++	new_frame->vbuf = codec_hevc_get_buf(sess, &hevc->common,
++					     &new_frame->slot);
+ 	if (!new_frame->vbuf) {
+ 		kfree(new_frame);
+ 		/*
+@@ -926,16 +928,15 @@ codec_hevc_set_sao(struct amvdec_session *sess, struct hevc_frame *frame)
+ 	amvdec_write_dos(core, HEVC_SAO_PIC_SIZE_LCU,
+ 			 (hevc->lcu_x_num - 1) | (hevc->lcu_y_num - 1) << 16);
+ 
+-	if (codec_hevc_use_downsample(sess->pixfmt_cap, hevc->is_10bit) ||
+-	    codec_hevc_use_mmu(core->platform->revision, sess->pixfmt_cap,
+-			       hevc->is_10bit))
++	if (hevc->common.fbc ||
++	    codec_hevc_use_mmu(core->platform->revision, &hevc->common))
+ 		buf_y_paddr =
+-		     hevc->common.fbc_buffer_paddr[vb->index];
++		     hevc->common.fbc_buffer_paddr[frame->slot];
+ 	else
+ 		buf_y_paddr =
+ 		       vb2_dma_contig_plane_dma_addr(vb, 0);
+ 
+-	if (codec_hevc_use_fbc(sess->pixfmt_cap, hevc->is_10bit)) {
++	if (hevc->common.fbc) {
+ 		val = amvdec_read_dos(core, HEVC_SAO_CTRL5) & ~0xff0000;
+ 		amvdec_write_dos(core, HEVC_SAO_CTRL5, val);
+ 		amvdec_write_dos(core, HEVC_CM_BODY_START_ADDR, buf_y_paddr);
+@@ -951,12 +952,11 @@ codec_hevc_set_sao(struct amvdec_session *sess, struct hevc_frame *frame)
+ 		amvdec_write_dos(core, HEVC_SAO_C_WPTR, buf_u_v_paddr);
+ 	}
+ 
+-	if (codec_hevc_use_mmu(core->platform->revision, sess->pixfmt_cap,
+-			       hevc->is_10bit)) {
++	if (codec_hevc_use_mmu(core->platform->revision, &hevc->common)) {
+ 		dma_addr_t header_adr = vb2_dma_contig_plane_dma_addr(vb, 0);
+ 
+-		if (codec_hevc_use_downsample(sess->pixfmt_cap, hevc->is_10bit))
+-			header_adr = hevc->common.mmu_header_paddr[vb->index];
++		if (hevc->common.fbc)
++			header_adr = hevc->common.mmu_header_paddr[frame->slot];
+ 		amvdec_write_dos(core, HEVC_CM_HEADER_START_ADDR, header_adr);
+ 		/* use HEVC_CM_HEADER_START_ADDR */
+ 		amvdec_write_dos_bits(core, HEVC_SAO_CTRL5, BIT(10));
+@@ -976,8 +976,7 @@ codec_hevc_set_sao(struct amvdec_session *sess, struct hevc_frame *frame)
+ 				val = 0x54 << 8;
+ 
+ 			/* enable first, compressed write */
+-			if (codec_hevc_use_fbc(sess->pixfmt_cap,
+-					       hevc->is_10bit))
++			if (hevc->common.fbc)
+ 				val |= BIT(8);
+ 
+ 			/* enable second, uncompressed write */
+@@ -1010,14 +1009,14 @@ codec_hevc_set_sao(struct amvdec_session *sess, struct hevc_frame *frame)
+ 	val = amvdec_read_dos(core, HEVC_SAO_CTRL1) & ~0x3ff3;
+ 	val |= 0xff0; /* Set endianness for 2-bytes swaps (nv12) */
+ 	if (core->platform->revision < VDEC_REVISION_G12A) {
+-		if (!codec_hevc_use_fbc(sess->pixfmt_cap, hevc->is_10bit))
++		if (!hevc->common.fbc)
+ 			val |= BIT(0); /* disable cm compression */
+ 		/* TOFIX: Handle Amlogic Framebuffer compression */
+ 	}
+ 
+ 	amvdec_write_dos(core, HEVC_SAO_CTRL1, val);
+ 
+-	if (!codec_hevc_use_fbc(sess->pixfmt_cap, hevc->is_10bit)) {
++	if (!hevc->common.fbc) {
+ 		/* no downscale for NV12 */
+ 		val = amvdec_read_dos(core, HEVC_SAO_CTRL5) & ~0xff0000;
+ 		amvdec_write_dos(core, HEVC_SAO_CTRL5, val);
+@@ -1090,7 +1089,7 @@ static dma_addr_t codec_hevc_get_frame_mv_paddr(struct codec_hevc *hevc,
+ 						struct hevc_frame *frame)
+ {
+ 	return hevc->workspace_paddr + MPRED_MV_OFFSET +
+-		(frame->vbuf->vb2_buf.index * MPRED_MV_BUF_SIZE);
++		(frame->slot * MPRED_MV_BUF_SIZE);
+ }
+ 
+ static void
+@@ -1225,7 +1224,7 @@ static void codec_hevc_set_mcrcc(struct amvdec_session *sess)
+ 	int l0_cnt = 0;
+ 	int l1_cnt = 0x7fff;
+ 
+-	if (!codec_hevc_use_fbc(sess->pixfmt_cap, hevc->is_10bit)) {
++	if (!hevc->common.fbc) {
+ 		l0_cnt = hevc->cur_frame->ref_num[0];
+ 		l1_cnt = hevc->cur_frame->ref_num[1];
+ 	}
+@@ -1328,11 +1327,11 @@ static void codec_hevc_set_ref_list(struct amvdec_session *sess,
+ 							     ref_poc_list[i]);
+ 		}
+ 
+-		if (codec_hevc_use_fbc(sess->pixfmt_cap, hevc->is_10bit)) {
+-			buf_id_y = ref_frame->vbuf->vb2_buf.index;
++		if (hevc->common.fbc) {
++			buf_id_y = ref_frame->slot;
+ 			buf_id_uv = buf_id_y;
+ 		} else {
+-			buf_id_y = ref_frame->vbuf->vb2_buf.index * 2;
++			buf_id_y = ref_frame->slot * 2;
+ 			buf_id_uv = buf_id_y + 1;
+ 		}
+ 
+@@ -1494,7 +1493,7 @@ static int codec_hevc_process_segment(struct amvdec_session *sess)
+ 		if (ret)
+ 			return ret;
+ 
+-		codec_hevc_update_table(sess, &hevc->common, hevc->is_10bit);
++		codec_hevc_update_table(sess, &hevc->common);
+ 		hevc->last_segment_addr = 0;
+ 	} else if (!hevc->cur_frame ||
+ 		   hevc->cur_frame->poc != hevc->curr_poc ||
+@@ -1521,11 +1520,9 @@ static int codec_hevc_process_segment(struct amvdec_session *sess)
+ 	codec_hevc_update_frame_refs(sess, hevc->cur_frame);
+ 	codec_hevc_update_col_frame(hevc);
+ 	codec_hevc_update_ldc_flag(hevc);
+-	if (codec_hevc_use_mmu(core->platform->revision, sess->pixfmt_cap,
+-			       hevc->is_10bit))
++	if (codec_hevc_use_mmu(core->platform->revision, &hevc->common))
+ 		codec_hevc_fill_mmu_map(sess, &hevc->common,
+-					&hevc->cur_frame->vbuf->vb2_buf,
+-					hevc->is_10bit);
++					hevc->cur_frame->slot, hevc->is_10bit);
+ 	codec_hevc_set_mc(sess, hevc->cur_frame);
+ 	codec_hevc_set_mcrcc(sess);
+ 	codec_hevc_set_mpred(sess, hevc->cur_frame, hevc->col_frame);
+@@ -1640,16 +1637,35 @@ static void codec_hevc_fetch_rpm(struct amvdec_session *sess)
+ 	}
+ }
+ 
++/*
++ * h96 0082: how many pictures can such a stream keep? The standard limits that by their size (level
++ * 5.x, A.4.2). One more waits for its turn, and one is spare.
++ */
++static unsigned int codec_hevc_num_pics(struct codec_hevc *hevc)
++{
++	const u32 most = 8912896;
++	u32 size = hevc->width * hevc->height;
++
++	if (size <= most / 4)
++		return 16 + 2;
++	if (size <= most / 2)
++		return 12 + 2;
++	if (size <= most / 4 * 3)
++		return 8 + 2;
++	return 6 + 2;
++}
++
+ static void codec_hevc_resume(struct amvdec_session *sess)
+ {
+ 	struct codec_hevc *hevc = sess->priv;
+ 
+-	if (codec_hevc_setup_buffers(sess, &hevc->common, hevc->is_10bit)) {
++	if (codec_hevc_setup_buffers(sess, &hevc->common, hevc->is_10bit,
++				     codec_hevc_num_pics(hevc))) {
+ 		amvdec_abort(sess);
+ 		return;
+ 	}
+ 
+-	codec_hevc_setup_decode_head(sess, hevc->is_10bit);
++	codec_hevc_setup_decode_head(sess, &hevc->common, hevc->is_10bit);
+ 	codec_hevc_process_segment_header(sess);
+ 	if (codec_hevc_process_segment(sess))
+ 		amvdec_abort(sess);
+@@ -1724,7 +1740,11 @@ static irqreturn_t codec_hevc_threaded_isr(struct amvdec_session *sess)
+ 		 * hears of the new size: it stops the queue then, and they were lost.
+ 		 */
+ 		__codec_hevc_flush_output(sess);
+-		amvdec_src_change(sess, hevc->dst_width, hevc->dst_height, 16,
++		amvdec_src_change(sess, hevc->dst_width, hevc->dst_height,
++				  codec_hevc_want_fbc(sess, hevc->dst_width,
++						      hevc->dst_height,
++						      hevc->is_10bit) ?
++				  min(16U, codec_hevc_num_pics(hevc)) : 16,
+ 				  hevc->is_10bit ? 10 : 8);
+ 		goto unlock;
+ 	}
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc_common.c b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+index d3190954d..51b07b583 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+@@ -26,19 +26,34 @@ const u16 vdec_hevc_parser_cmd[] = {
+ 	0x7C00
+ };
+ 
++bool codec_hevc_want_fbc(struct amvdec_session *sess, u32 width, u32 height,
++			 int is_10bit)
++{
++	const u32 revision = sess->core->platform->revision;
++
++	if (is_10bit)
++		return true;
++
++	/* the 8-bit kind is only known to work here */
++	return revision >= VDEC_REVISION_GXL && revision < VDEC_REVISION_G12A &&
++	       width * height > 1920 * 1088;
++}
++EXPORT_SYMBOL_GPL(codec_hevc_want_fbc);
++
+ /* Configure decode head read mode */
+-void codec_hevc_setup_decode_head(struct amvdec_session *sess, int is_10bit)
++void codec_hevc_setup_decode_head(struct amvdec_session *sess,
++				  struct codec_hevc_common *comm, int is_10bit)
+ {
+ 	struct amvdec_core *core = sess->core;
+-	u32 use_mmu = codec_hevc_use_mmu(core->platform->revision,
+-					 sess->pixfmt_cap, is_10bit);
++	u32 use_mmu = codec_hevc_use_mmu(core->platform->revision, comm);
+ 	u32 body_size = amvdec_amfbc_body_size(sess->width, sess->height,
+ 					       is_10bit, use_mmu);
+ 	u32 head_size = amvdec_amfbc_head_size(sess->width, sess->height);
+ 
+-	if (!codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit)) {
++	if (!comm->fbc) {
+ 		/* Enable 2-plane reference read mode */
+ 		amvdec_write_dos(core, HEVCD_MPP_DECOMP_CTL1, BIT(31));
++		amvdec_clear_dos_bits(core, HEVC_SAO_CTRL5, BIT(9));
+ 		return;
+ 	}
+ 
+@@ -48,8 +63,7 @@ void codec_hevc_setup_decode_head(struct amvdec_session *sess, int is_10bit)
+ 	else
+ 		amvdec_clear_dos_bits(core, HEVC_SAO_CTRL5, BIT(9));
+ 
+-	if (codec_hevc_use_mmu(core->platform->revision,
+-			       sess->pixfmt_cap, is_10bit))
++	if (use_mmu)
+ 		amvdec_write_dos(core, HEVCD_MPP_DECOMP_CTL1, BIT(4));
+ 	else if (!is_10bit)
+ 		amvdec_write_dos(core, HEVCD_MPP_DECOMP_CTL1, BIT(3));
+@@ -67,14 +81,14 @@ EXPORT_SYMBOL_GPL(codec_hevc_setup_decode_head);
+ /* Where the hardware reads the picture of this slot from; false if there was none yet */
+ static bool codec_hevc_slot_addr(struct amvdec_session *sess,
+ 				 struct codec_hevc_common *comm,
+-				 unsigned int idx, int is_10bit,
++				 unsigned int idx,
+ 				 dma_addr_t *y, dma_addr_t *uv)
+ {
+ 	const u32 revision = sess->core->platform->revision;
+ 
+-	if (codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit)) {
++	if (comm->fbc) {
+ 		/* references are the decoder's own buffers, not the client's */
+-		if (codec_hevc_use_mmu(revision, sess->pixfmt_cap, is_10bit))
++		if (codec_hevc_use_mmu(revision, comm))
+ 			*y = comm->mmu_header_paddr[idx];
+ 		else
+ 			*y = comm->fbc_buffer_paddr[idx];
+@@ -100,25 +114,23 @@ static void codec_hevc_clear_refs(struct amvdec_core *core)
+ }
+ 
+ static void codec_hevc_write_table_gxbb(struct amvdec_session *sess,
+-					struct codec_hevc_common *comm,
+-					int is_10bit)
++					struct codec_hevc_common *comm)
+ {
+ 	struct amvdec_core *core = sess->core;
+-	bool fbc = codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit);
+ 	unsigned int idx, n, written = 0;
+ 	dma_addr_t y = 0, uv = 0;
+ 	u32 val = 0;
+ 
+ 	amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CONF_ADDR, 0);
+ 
+-	n = min(sess->num_dst_bufs, (unsigned int)MAX_REF_PIC_NUM);
++	n = comm->num_slots;
+ 	for (idx = 0; idx < n; ++idx) {
+-		if (!codec_hevc_slot_addr(sess, comm, idx, is_10bit, &y, &uv))
++		if (!codec_hevc_slot_addr(sess, comm, idx, &y, &uv))
+ 			continue;
+ 
+-		val = y | ((fbc ? idx : idx * 2) << 8) | 1;
++		val = y | ((comm->fbc ? idx : idx * 2) << 8) | 1;
+ 		amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CMD_ADDR, val);
+-		if (!fbc)
++		if (!comm->fbc)
+ 			amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CMD_ADDR,
+ 					 uv | ((idx * 2 + 1) << 8) | 1);
+ 		written++;
+@@ -133,11 +145,9 @@ static void codec_hevc_write_table_gxbb(struct amvdec_session *sess,
+ }
+ 
+ static void codec_hevc_write_table_gxl(struct amvdec_session *sess,
+-				       struct codec_hevc_common *comm,
+-				       int is_10bit)
++				       struct codec_hevc_common *comm)
+ {
+ 	struct amvdec_core *core = sess->core;
+-	bool fbc = codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit);
+ 	dma_addr_t y = 0, uv = 0;
+ 	unsigned int idx, n;
+ 
+@@ -149,16 +159,16 @@ static void codec_hevc_write_table_gxl(struct amvdec_session *sess,
+ 	 * (h96, 05.09.2026), so every index needs an entry. One that never held a picture
+ 	 * is not a reference either; it gets the address of its neighbour rather than 0.
+ 	 */
+-	n = min(sess->num_dst_bufs, (unsigned int)MAX_REF_PIC_NUM);
++	n = comm->num_slots;
+ 	for (idx = 0; idx < n; ++idx)
+-		if (codec_hevc_slot_addr(sess, comm, idx, is_10bit, &y, &uv))
++		if (codec_hevc_slot_addr(sess, comm, idx, &y, &uv))
+ 			break;
+ 
+ 	for (idx = 0; idx < n; ++idx) {
+-		codec_hevc_slot_addr(sess, comm, idx, is_10bit, &y, &uv);
++		codec_hevc_slot_addr(sess, comm, idx, &y, &uv);
+ 
+ 		amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_DATA, y >> 5);
+-		if (!fbc)
++		if (!comm->fbc)
+ 			amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_DATA,
+ 					 uv >> 5);
+ 	}
+@@ -168,13 +178,12 @@ static void codec_hevc_write_table_gxl(struct amvdec_session *sess,
+ }
+ 
+ static void codec_hevc_write_table(struct amvdec_session *sess,
+-				   struct codec_hevc_common *comm,
+-				   int is_10bit)
++				   struct codec_hevc_common *comm)
+ {
+ 	if (sess->core->platform->revision == VDEC_REVISION_GXBB)
+-		codec_hevc_write_table_gxbb(sess, comm, is_10bit);
++		codec_hevc_write_table_gxbb(sess, comm);
+ 	else
+-		codec_hevc_write_table_gxl(sess, comm, is_10bit);
++		codec_hevc_write_table_gxl(sess, comm);
+ }
+ 
+ void codec_hevc_free_mmu_headers(struct amvdec_session *sess,
+@@ -194,33 +203,6 @@ void codec_hevc_free_mmu_headers(struct amvdec_session *sess,
+ }
+ EXPORT_SYMBOL_GPL(codec_hevc_free_mmu_headers);
+ 
+-static int codec_hevc_alloc_mmu_headers(struct amvdec_session *sess,
+-					struct codec_hevc_common *comm)
+-{
+-	struct device *dev = sess->core->dev;
+-	u32 idx, num = min_t(u32, sess->num_dst_bufs, MAX_REF_PIC_NUM);
+-
+-	for (idx = 0; idx < num; ++idx) {
+-		dma_addr_t paddr;
+-		void *vaddr;
+-
+-		if (comm->mmu_header_vaddr[idx])
+-			continue;
+-
+-		vaddr = dma_alloc_coherent(dev, MMU_COMPRESS_HEADER_SIZE,
+-					   &paddr, GFP_KERNEL);
+-		if (!vaddr) {
+-			codec_hevc_free_mmu_headers(sess, comm);
+-			return -ENOMEM;
+-		}
+-
+-		comm->mmu_header_vaddr[idx] = vaddr;
+-		comm->mmu_header_paddr[idx] = paddr;
+-	}
+-
+-	return 0;
+-}
+-
+ void codec_hevc_free_fbc_buffers(struct amvdec_session *sess,
+ 				 struct codec_hevc_common *comm)
+ {
+@@ -252,54 +234,59 @@ void codec_hevc_free_fbc_buffers(struct amvdec_session *sess,
+ }
+ EXPORT_SYMBOL_GPL(codec_hevc_free_fbc_buffers);
+ 
+-static int codec_hevc_alloc_fbc_buffers(struct amvdec_session *sess,
+-					struct codec_hevc_common *comm)
++/* The memory of one slot. If there is none, nothing has changed for the others. */
++static int codec_hevc_alloc_fbc_slot(struct amvdec_session *sess,
++				     struct codec_hevc_common *comm, u32 idx)
+ {
+ 	struct device *dev = sess->core->dev;
+-	u32 idx, num = min_t(u32, sess->num_dst_bufs, MAX_REF_PIC_NUM);
+-	u32 use_mmu;
+-	u32 am21_size;
+-	const u32 revision = sess->core->platform->revision;
+-	const u32 is_10bit = sess->bitdepth == 10 ? 1 : 0;
+-	int ret;
++	dma_addr_t paddr;
++	void *vaddr;
++
++	if (!comm->fbc_buffer_vaddr[idx]) {
++		vaddr = dma_alloc_coherent(dev, comm->fbc_buffer_size, &paddr,
++					   GFP_KERNEL);
++		if (!vaddr)
++			return -ENOMEM;
++
++		comm->fbc_buffer_vaddr[idx] = vaddr;
++		comm->fbc_buffer_paddr[idx] = paddr;
++	}
++
++	if (codec_hevc_use_mmu(sess->core->platform->revision, comm) &&
++	    !comm->mmu_header_vaddr[idx]) {
++		vaddr = dma_alloc_coherent(dev, MMU_COMPRESS_HEADER_SIZE,
++					   &paddr, GFP_KERNEL);
++		if (!vaddr)
++			return -ENOMEM;
++
++		comm->mmu_header_vaddr[idx] = vaddr;
++		comm->mmu_header_paddr[idx] = paddr;
++	}
+ 
+-	use_mmu = codec_hevc_use_mmu(revision, sess->pixfmt_cap,
+-				     is_10bit);
++	return 0;
++}
+ 
+-	am21_size = amvdec_amfbc_size(sess->width, sess->height,
+-				      is_10bit, use_mmu);
++static int codec_hevc_alloc_fbc_buffers(struct amvdec_session *sess,
++					struct codec_hevc_common *comm)
++{
++	const u32 revision = sess->core->platform->revision;
++	u32 idx;
+ 
+-	comm->fbc_buffer_size = am21_size;
++	comm->fbc_buffer_size =
++		amvdec_amfbc_size(sess->width, sess->height,
++				  sess->bitdepth == 10,
++				  codec_hevc_use_mmu(revision, comm));
+ 
+ 	/*
+ 	 * h96 0055: for every index, not only for the buffers that are queued right
+ 	 * now. Codec2 queues the rest later, and the hardware got address 0 for
+ 	 * them: it would have decoded into the first megabytes of the memory.
+ 	 */
+-	for (idx = 0; idx < num; ++idx) {
+-		dma_addr_t paddr;
+-		void *vaddr;
+-
+-		if (comm->fbc_buffer_vaddr[idx])
+-			continue;
+-
+-		vaddr = dma_alloc_coherent(dev, am21_size, &paddr, GFP_KERNEL);
+-		if (!vaddr) {
++	for (idx = 0; idx < comm->num_slots; ++idx) {
++		if (codec_hevc_alloc_fbc_slot(sess, comm, idx)) {
+ 			codec_hevc_free_fbc_buffers(sess, comm);
+ 			return -ENOMEM;
+ 		}
+-
+-		comm->fbc_buffer_vaddr[idx] = vaddr;
+-		comm->fbc_buffer_paddr[idx] = paddr;
+-	}
+-
+-	if (codec_hevc_use_mmu(revision, sess->pixfmt_cap, is_10bit) &&
+-	    codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit)) {
+-		ret = codec_hevc_alloc_mmu_headers(sess, comm);
+-		if (ret) {
+-			codec_hevc_free_fbc_buffers(sess, comm);
+-			return ret;
+-		}
+ 	}
+ 
+ 	return 0;
+@@ -307,26 +294,28 @@ static int codec_hevc_alloc_fbc_buffers(struct amvdec_session *sess,
+ 
+ int codec_hevc_setup_buffers(struct amvdec_session *sess,
+ 			     struct codec_hevc_common *comm,
+-			     int is_10bit)
++			     int is_10bit, unsigned int num_pics)
+ {
+-	struct amvdec_core *core = sess->core;
+-	struct device *dev = core->dev;
++	const u32 revision = sess->core->platform->revision;
++	struct device *dev = sess->core->dev;
+ 	int i, ret;
+ 
++	comm->fbc = codec_hevc_want_fbc(sess, sess->width, sess->height,
++					is_10bit);
++	comm->num_slots = min_t(unsigned int, MAX_REF_PIC_NUM,
++				comm->fbc ? num_pics : sess->num_dst_bufs);
++
+ 	/*
+ 	 * h96 0055: a resolution change inside a session comes through here again.
+ 	 * The table was simply overwritten, and nobody could free the old buffers
+ 	 * any more: 4 MiB for each of them at 1080p. Those of the right size stay.
+ 	 */
+-	if (comm->fbc_buffer_size !=
++	if (!comm->fbc || comm->fbc_buffer_size !=
+ 	    amvdec_amfbc_size(sess->width, sess->height, is_10bit,
+-			      codec_hevc_use_mmu(core->platform->revision,
+-						 sess->pixfmt_cap, is_10bit)))
++			      codec_hevc_use_mmu(revision, comm)))
+ 		codec_hevc_free_fbc_buffers(sess, comm);
+ 
+-	if (codec_hevc_use_mmu(core->platform->revision,
+-			       sess->pixfmt_cap, is_10bit) &&
+-	    !comm->mmu_map_vaddr) {
++	if (codec_hevc_use_mmu(revision, comm) && !comm->mmu_map_vaddr) {
+ 		comm->mmu_map_vaddr = dma_alloc_coherent(dev, MMU_MAP_SIZE,
+ 							 &comm->mmu_map_paddr,
+ 							 GFP_KERNEL);
+@@ -334,9 +323,7 @@ int codec_hevc_setup_buffers(struct amvdec_session *sess,
+ 			return -ENOMEM;
+ 	}
+ 
+-	if (codec_hevc_use_mmu(core->platform->revision,
+-			       sess->pixfmt_cap, is_10bit) ||
+-	    codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit)) {
++	if (comm->fbc) {
+ 		ret = codec_hevc_alloc_fbc_buffers(sess, comm);
+ 		if (ret)
+ 			return ret;
+@@ -353,27 +340,21 @@ int codec_hevc_setup_buffers(struct amvdec_session *sess,
+ 		comm->slots[i].uv = 0;
+ 	}
+ 
+-	/* the decoder's own buffers (10 bit) are known now, others with the first picture */
++	/* written with the next picture, see codec_hevc_update_table() */
+ 	comm->slots_changed = true;
+-	if (codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit))
+-		codec_hevc_write_table(sess, comm, is_10bit);
+ 
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(codec_hevc_setup_buffers);
+ 
+ bool codec_hevc_update_table(struct amvdec_session *sess,
+-			     struct codec_hevc_common *comm,
+-			     int is_10bit)
++			     struct codec_hevc_common *comm)
+ {
+ 	if (!comm->slots_changed)
+ 		return false;
+ 
+ 	comm->slots_changed = false;
+-	if (codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit))
+-		return false;	/* the decoder's own buffers do not move */
+-
+-	codec_hevc_write_table(sess, comm, is_10bit);
++	codec_hevc_write_table(sess, comm);
+ 	return true;
+ }
+ EXPORT_SYMBOL_GPL(codec_hevc_update_table);
+@@ -393,13 +374,50 @@ static bool codec_hevc_buf_in_use(struct codec_hevc_common *comm,
+ 	return false;
+ }
+ 
++/* A slot of the pool. There is one for every picture that the decoder may keep, and if a stream
++ * keeps more of them than it should, there will be another one.
++ */
++static int codec_hevc_get_fbc_slot(struct amvdec_session *sess,
++				   struct codec_hevc_common *comm)
++{
++	unsigned int i;
++
++	for (i = 0; i < comm->num_slots; ++i)
++		if (!comm->slots[i].in_use)
++			return i;
++
++	if (i == MAX_REF_PIC_NUM)
++		return -ENOBUFS;
++
++	if (codec_hevc_alloc_fbc_slot(sess, comm, i))
++		return -ENOMEM;
++
++	dev_info(sess->core->dev, "h96: the stream keeps more than %u pictures\n",
++		 i);
++	comm->num_slots = i + 1;
++	comm->slots_changed = true;
++
++	return i;
++}
++
+ struct vb2_v4l2_buffer *codec_hevc_get_buf(struct amvdec_session *sess,
+-					   struct codec_hevc_common *comm)
++					   struct codec_hevc_common *comm,
++					   unsigned int *index)
+ {
+ 	unsigned int i, n = v4l2_m2m_num_dst_bufs_ready(sess->m2m_ctx);
+ 	struct vb2_v4l2_buffer *vbuf;
++	int fbc_slot = 0;
+ 
+ 	comm->bufs_refused = 0;
++	if (comm->fbc && n) {
++		fbc_slot = codec_hevc_get_fbc_slot(sess, comm);
++		if (fbc_slot < 0) {
++			dev_err(sess->core->dev,
++				"h96: no memory for another reference picture\n");
++			amvdec_abort(sess);
++			return NULL;
++		}
++	}
+ 
+ 	/* Once around the queue: what cannot be used now goes back to its end */
+ 	while (n-- && (vbuf = v4l2_m2m_dst_buf_remove(sess->m2m_ctx))) {
+@@ -407,7 +425,14 @@ struct vb2_v4l2_buffer *codec_hevc_get_buf(struct amvdec_session *sess,
+ 		struct codec_hevc_slot *slot;
+ 		dma_addr_t y, uv;
+ 
+-		if (codec_hevc_buf_in_use(comm, vb)) {
++		if (n && comm->keep & BIT(vb->index)) {
++			comm->keep &= ~BIT(vb->index);
++			v4l2_m2m_buf_queue(sess->m2m_ctx, vbuf);
++			n++;
++			continue;
++		}
++
++		if (!comm->fbc && codec_hevc_buf_in_use(comm, vb)) {
+ 			v4l2_m2m_buf_queue(sess->m2m_ctx, vbuf);
+ 			comm->bufs_refused++;
+ 			continue;
+@@ -423,6 +448,13 @@ struct vb2_v4l2_buffer *codec_hevc_get_buf(struct amvdec_session *sess,
+ 			continue;
+ 		}
+ 
++		if (comm->fbc) {
++			comm->slots[fbc_slot].in_use = true;
++			*index = fbc_slot;
++			return vbuf;
++		}
++
++		*index = vb->index;
+ 		slot = &comm->slots[vb->index];
+ 		y = vb2_dma_contig_plane_dma_addr(vb, 0);
+ 		uv = codec_hevc_chroma_paddr(sess, vb);
+@@ -462,8 +494,7 @@ EXPORT_SYMBOL_GPL(codec_hevc_put_buf);
+ 
+ void codec_hevc_fill_mmu_map(struct amvdec_session *sess,
+ 			     struct codec_hevc_common *comm,
+-			     struct vb2_buffer *vb,
+-			     u32 is_10bit)
++			     unsigned int index, u32 is_10bit)
+ {
+ 	u32 use_mmu;
+ 	u32 size;
+@@ -472,14 +503,13 @@ void codec_hevc_fill_mmu_map(struct amvdec_session *sess,
+ 	u32 first_page;
+ 	u32 i;
+ 
+-	use_mmu = codec_hevc_use_mmu(sess->core->platform->revision,
+-				     sess->pixfmt_cap, is_10bit);
++	use_mmu = codec_hevc_use_mmu(sess->core->platform->revision, comm);
+ 
+ 	size = amvdec_amfbc_size(sess->width, sess->height, is_10bit,
+ 				 use_mmu);
+ 
+ 	nb_pages = size / PAGE_SIZE;
+-	first_page = comm->fbc_buffer_paddr[vb->index] >> PAGE_SHIFT;
++	first_page = comm->fbc_buffer_paddr[index] >> PAGE_SHIFT;
+ 	for (i = 0; i < nb_pages; ++i)
+ 		mmu_map[i] = first_page + i;
+ }
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc_common.h b/drivers/staging/media/meson/vdec/codec_hevc_common.h
+index 729c359bf..17f5274b8 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.h
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.h
+@@ -63,8 +63,17 @@ struct codec_hevc_slot {
+ 	bool in_use;
+ };
+ 
++/*
++ * h96 0082: with compressed references (@fbc) the slots are not the client's buffers but those of
++ * a small pool of our own. The hardware writes every picture twice then: compressed into the slot,
++ * for the pictures to come, and as NV12 into the CAPTURE buffer, for the client. That one can go
++ * and be used again at once.
++ */
+ struct codec_hevc_common {
+ 	struct codec_hevc_slot slots[MAX_REF_PIC_NUM];
++	unsigned int num_slots;
++	bool	   fbc;
++	u32	   keep;	/* CAPTURE buffers to be taken only if there is no other */
+ 	bool	   slots_changed;	/* the hardware's table is out of date */
+ 	/* h96 0073: CAPTURE buffers that were there, but are still references */
+ 	unsigned int bufs_refused;
+@@ -80,28 +89,25 @@ struct codec_hevc_common {
+ 	dma_addr_t mmu_map_paddr;
+ };
+ 
+-/* Returns 1 if we must use framebuffer compression */
+-static inline int codec_hevc_use_fbc(u32 pixfmt, int is_10bit)
+-{
+-	/* TOFIX: Handle Amlogic Compressed buffer for 8bit also */
+-	return is_10bit;
+-}
+-
+-/* Returns 1 if we are decoding 10-bit but outputting 8-bit NV12 */
+-static inline int codec_hevc_use_downsample(u32 pixfmt, int is_10bit)
+-{
+-	return is_10bit;
+-}
+-
+ /* Returns 1 if we are decoding using the IOMMU */
+-static inline int codec_hevc_use_mmu(u32 revision, u32 pixfmt, int is_10bit)
++static inline int codec_hevc_use_mmu(u32 revision,
++				     const struct codec_hevc_common *comm)
+ {
+-	return revision >= VDEC_REVISION_G12A &&
+-	       codec_hevc_use_fbc(pixfmt, is_10bit);
++	return revision >= VDEC_REVISION_G12A && comm->fbc;
+ }
+ 
++/**
++ * codec_hevc_want_fbc() - compressed references for this stream?
++ *
++ * With 10 bits always: the hardware knows no other references then. With 8 bits for pictures larger
++ * than 1080p: a 4K60 video takes a third less of the memory's bandwidth.
++ */
++bool codec_hevc_want_fbc(struct amvdec_session *sess, u32 width, u32 height,
++			 int is_10bit);
++
+ /* Configure decode head read mode */
+-void codec_hevc_setup_decode_head(struct amvdec_session *sess, int is_10bit);
++void codec_hevc_setup_decode_head(struct amvdec_session *sess,
++				  struct codec_hevc_common *comm, int is_10bit);
+ 
+ void codec_hevc_free_fbc_buffers(struct amvdec_session *sess,
+ 				 struct codec_hevc_common *comm);
+@@ -109,9 +115,15 @@ void codec_hevc_free_fbc_buffers(struct amvdec_session *sess,
+ void codec_hevc_free_mmu_headers(struct amvdec_session *sess,
+ 				 struct codec_hevc_common *comm);
+ 
++/**
++ * codec_hevc_setup_buffers() - for a new stream, or a new size
++ *
++ * @num_pics: so many pictures the decoder keeps at the same time at most, the current one included.
++ *	      Only looked at for compressed references.
++ */
+ int codec_hevc_setup_buffers(struct amvdec_session *sess,
+ 			     struct codec_hevc_common *comm,
+-			     int is_10bit);
++			     int is_10bit, unsigned int num_pics);
+ 
+ /**
+  * codec_hevc_get_buf() - Take a CAPTURE buffer for the next picture
+@@ -120,14 +132,13 @@ int codec_hevc_setup_buffers(struct amvdec_session *sess,
+  * for the stream are returned with an error. The caller must call codec_hevc_put_buf() when
+  * nothing refers to the picture any more.
+  *
+- * Returns NULL if there is no such buffer at the moment.
++ * Returns NULL if there is no such buffer at the moment. @index is the slot of the picture.
+  */
+ struct vb2_v4l2_buffer *codec_hevc_get_buf(struct amvdec_session *sess,
+-					   struct codec_hevc_common *comm);
++					   struct codec_hevc_common *comm,
++					   unsigned int *index);
+ void codec_hevc_put_buf(struct codec_hevc_common *comm, unsigned int index);
+ 
+-/* No buffer is with the client: waiting for one would be waiting for ever */
+-
+ /**
+  * codec_hevc_update_table() - Tell the hardware where the pictures are
+  *
+@@ -137,12 +148,10 @@ void codec_hevc_put_buf(struct codec_hevc_common *comm, unsigned int index);
+  * Returns true if the table had to be written.
+  */
+ bool codec_hevc_update_table(struct amvdec_session *sess,
+-			     struct codec_hevc_common *comm,
+-			     int is_10bit);
++			     struct codec_hevc_common *comm);
+ 
+ void codec_hevc_fill_mmu_map(struct amvdec_session *sess,
+ 			     struct codec_hevc_common *comm,
+-			     struct vb2_buffer *vb,
+-			     u32 is_10bit);
++			     unsigned int index, u32 is_10bit);
+ 
+ #endif
+diff --git a/drivers/staging/media/meson/vdec/codec_vp9.c b/drivers/staging/media/meson/vdec/codec_vp9.c
+index 13e27f860..2cce60e5c 100644
+--- a/drivers/staging/media/meson/vdec/codec_vp9.c
++++ b/drivers/staging/media/meson/vdec/codec_vp9.c
+@@ -46,6 +46,8 @@
+ #define MAX_REF_PIC_NUM		24
+ #define REFS_PER_FRAME		3
+ #define REF_FRAMES		8
++/* h96 0082: the references, the current picture, and the one before it for its motion vectors */
++#define VP9_NUM_PICS		(REF_FRAMES + 2)
+ #define MV_MEM_UNIT		0x240
+ #define ADAPT_PROB_SIZE		0xf80
+ 
+@@ -427,14 +429,15 @@ struct loopfilter {
+ 
+ struct vp9_frame {
+ 	struct list_head list;
+-	struct vb2_v4l2_buffer *vbuf;
+-	int index;
++	struct vb2_v4l2_buffer *vbuf;	/* NULL: shown, and used again since */
++	unsigned int index;	/* its slot, see struct codec_hevc_slot */
+ 	int intra_only;
+ 	int show;
+ 	bool hidden;	/* h96 0073: decoded with show_frame = 0, even if it is shown by now */
+ 	int type;
+ 	int done;
+ 	u32 decode_idx;	/* h96 0080: the how-manieth it was */
++	dma_addr_t paddr[2];	/* h96 0082: the client's memory */
+ 	unsigned int width;
+ 	unsigned int height;
+ };
+@@ -842,7 +845,7 @@ static void codec_vp9_setup_workspace(struct amvdec_session *sess,
+ 	amvdec_write_dos(core, VP9_COUNT_SWAP_BUFFER, wkaddr + COUNT_OFFSET);
+ 	amvdec_write_dos(core, LMEM_DUMP_ADR, wkaddr + LMEM_OFFSET);
+ 
+-	if (codec_hevc_use_mmu(revision, sess->pixfmt_cap, vp9->is_10bit)) {
++	if (codec_hevc_use_mmu(revision, &vp9->common)) {
+ 		amvdec_write_dos(core, HEVC_SAO_MMU_VH0_ADDR,
+ 				 wkaddr + MMU_VBH_OFFSET);
+ 		amvdec_write_dos(core, HEVC_SAO_MMU_VH1_ADDR,
+@@ -1020,14 +1023,14 @@ static void codec_vp9_set_sao(struct amvdec_session *sess,
+ 	dma_addr_t buf_u_v_paddr;
+ 	u32 val;
+ 
+-	if (codec_hevc_use_downsample(sess->pixfmt_cap, vp9->is_10bit))
++	if (vp9->common.fbc)
+ 		buf_y_paddr =
+-			vp9->common.fbc_buffer_paddr[vb->index];
++			vp9->common.fbc_buffer_paddr[vp9->cur_frame->index];
+ 	else
+ 		buf_y_paddr =
+ 		       vb2_dma_contig_plane_dma_addr(vb, 0);
+ 
+-	if (codec_hevc_use_fbc(sess->pixfmt_cap, vp9->is_10bit))
++	if (vp9->common.fbc)
+ 		amvdec_write_dos(core, HEVC_CM_BODY_START_ADDR, buf_y_paddr);
+ 
+ 	if (sess->pixfmt_cap == V4L2_PIX_FMT_NV12M) {
+@@ -1040,12 +1043,11 @@ static void codec_vp9_set_sao(struct amvdec_session *sess,
+ 		amvdec_write_dos(core, HEVC_SAO_C_WPTR, buf_u_v_paddr);
+ 	}
+ 
+-	if (codec_hevc_use_mmu(core->platform->revision, sess->pixfmt_cap,
+-			       vp9->is_10bit)) {
++	if (codec_hevc_use_mmu(core->platform->revision, &vp9->common)) {
+ 		dma_addr_t header_adr;
+ 
+-		if (codec_hevc_use_downsample(sess->pixfmt_cap, vp9->is_10bit))
+-			header_adr = vp9->common.mmu_header_paddr[vb->index];
++		if (vp9->common.fbc)
++			header_adr = vp9->common.mmu_header_paddr[vp9->cur_frame->index];
+ 		else
+ 			header_adr = vb2_dma_contig_plane_dma_addr(vb, 0);
+ 		amvdec_write_dos(core, HEVC_CM_HEADER_START_ADDR, header_adr);
+@@ -1062,7 +1064,7 @@ static void codec_vp9_set_sao(struct amvdec_session *sess,
+ 		amvdec_clear_dos_bits(core, HEVC_DBLK_CFGB,
+ 				      BIT(4) | BIT(5) | BIT(8) | BIT(9));
+ 		/* enable first, compressed write */
+-		if (codec_hevc_use_fbc(sess->pixfmt_cap, vp9->is_10bit))
++		if (vp9->common.fbc)
+ 			amvdec_write_dos_bits(core, HEVC_DBLK_CFGB, BIT(8));
+ 
+ 		/* enable second, uncompressed write */
+@@ -1081,7 +1083,7 @@ static void codec_vp9_set_sao(struct amvdec_session *sess,
+ 	val |= 0xff0; /* Set endianness for 2-bytes swaps (nv12) */
+ 	if (core->platform->revision < VDEC_REVISION_G12A) {
+ 		val &= ~0x3;
+-		if (!codec_hevc_use_fbc(sess->pixfmt_cap, vp9->is_10bit))
++		if (!vp9->common.fbc)
+ 			val |= BIT(0); /* disable cm compression */
+ 		/* TOFIX: Handle Amlogic Framebuffer compression */
+ 	}
+@@ -1370,7 +1372,7 @@ static void codec_vp9_set_refs(struct amvdec_session *sess,
+ 		if (!frame)
+ 			continue;	/* vozmozhno tol'ko do pervogo kadra */
+ 
+-		if (codec_hevc_use_fbc(sess->pixfmt_cap, vp9->is_10bit)) {
++		if (vp9->common.fbc) {
+ 			id_y = frame->index;
+ 			id_u_v = id_y;
+ 		} else {
+@@ -1392,8 +1394,7 @@ static void codec_vp9_set_mc(struct amvdec_session *sess,
+ 	u32 sz;
+ 	int i;
+ 
+-	use_mmu = codec_hevc_use_mmu(core->platform->revision,
+-				     sess->pixfmt_cap, vp9->is_10bit);
++	use_mmu = codec_hevc_use_mmu(core->platform->revision, &vp9->common);
+ 
+ 	amvdec_write_dos(core, HEVCD_MPP_ANC_CANVAS_ACCCONFIG_ADDR, 1);
+ 	codec_vp9_set_refs(sess, vp9);
+@@ -1472,7 +1473,7 @@ static struct vp9_frame *codec_vp9_get_new_frame(struct amvdec_session *sess,
+ 	struct codec_vp9 *vp9 = sess->priv;
+ 	union rpm_param *param = &vp9->rpm_param;
+ 	struct vb2_v4l2_buffer *vbuf;
+-	struct vp9_frame *new_frame;
++	struct vp9_frame *new_frame, *tmp;
+ 
+ 	*why = VP9_NF_OK;
+ 
+@@ -1482,7 +1483,19 @@ static struct vp9_frame *codec_vp9_get_new_frame(struct amvdec_session *sess,
+ 		return NULL;
+ 	}
+ 
+-	vbuf = codec_hevc_get_buf(sess, &vp9->common);
++	/*
++	 * h96 0082: with compressed references the client's buffer of a picture may be written again
++	 * while the picture is still one. But the stream can have it shown once more, see
++	 * codec_vp9_show_existing_frame(), so take those last.
++	 */
++	vp9->common.keep = 0;
++	if (vp9->common.fbc)
++		list_for_each_entry(tmp, &vp9->ref_frames_list, list)
++			if (tmp->done && tmp->vbuf)
++				vp9->common.keep |=
++					BIT(tmp->vbuf->vb2_buf.index);
++
++	vbuf = codec_hevc_get_buf(sess, &vp9->common, &new_frame->index);
+ 	if (!vbuf) {
+ 		kfree(new_frame);
+ 		*why = codec_vp9_starvation_is_final(sess, vp9) ?
+@@ -1491,7 +1504,16 @@ static struct vp9_frame *codec_vp9_get_new_frame(struct amvdec_session *sess,
+ 	}
+ 
+ 	new_frame->vbuf = vbuf;
+-	new_frame->index = vbuf->vb2_buf.index;
++	new_frame->paddr[0] = vb2_dma_contig_plane_dma_addr(&vbuf->vb2_buf, 0);
++	new_frame->paddr[1] = vb2_dma_contig_plane_dma_addr(&vbuf->vb2_buf, 1);
++
++	/* h96 0082: this is the end of what was in it, also if it has another number now */
++	list_for_each_entry(tmp, &vp9->ref_frames_list, list)
++		if (tmp->done && tmp->vbuf &&
++		    (tmp->vbuf == vbuf ||
++		     tmp->paddr[0] == new_frame->paddr[0] ||
++		     tmp->paddr[1] == new_frame->paddr[1]))
++			tmp->vbuf = NULL;
+ 	new_frame->intra_only = param->p.intra_only;
+ 	new_frame->show = param->p.show_frame;
+ 	new_frame->hidden = !param->p.show_frame;
+@@ -1511,7 +1533,7 @@ static void codec_vp9_rm_noshow_frame(struct amvdec_session *sess)
+ 	struct vp9_frame *tmp, *n;
+ 
+ 	list_for_each_entry_safe(tmp, n, &vp9->ref_frames_list, list) {
+-		if (tmp->show)
++		if (tmp->show && !tmp->done)
+ 			continue;
+ 
+ 		/*
+@@ -1529,9 +1551,12 @@ static void codec_vp9_rm_noshow_frame(struct amvdec_session *sess)
+ 			continue;
+ 
+ 		pr_debug("rm noshow: %u\n", tmp->index);
+-		v4l2_m2m_buf_queue(sess->m2m_ctx, tmp->vbuf);
++		/* h96 0082: or it was shown long ago, only its slot is wanted then */
++		if (!tmp->done) {
++			v4l2_m2m_buf_queue(sess->m2m_ctx, tmp->vbuf);
++			vp9->frames_num--;
++		}
+ 		codec_vp9_free_frame(vp9, tmp);
+-		vp9->frames_num--;
+ 	}
+ }
+ 
+@@ -1607,7 +1632,7 @@ static void codec_vp9_process_frame(struct amvdec_session *sess)
+ 	/* dolg pered proshivkoj budet pogashen nizhe, v konce etoj funkcii */
+ 	vp9->frame_pending = false;
+ 
+-	if (codec_hevc_update_table(sess, &vp9->common, vp9->is_10bit))
++	if (codec_hevc_update_table(sess, &vp9->common))
+ 		vp9->stats.anc_refresh++;
+ 
+ 	pr_debug("frame %d: type: %08X; show_exist: %u; show: %u, intra_only: %u\n",
+@@ -1619,11 +1644,9 @@ static void codec_vp9_process_frame(struct amvdec_session *sess)
+ 		codec_vp9_sync_ref(vp9);
+ 	codec_vp9_update_next_ref(vp9);
+ 
+-	if (codec_hevc_use_mmu(core->platform->revision, sess->pixfmt_cap,
+-			       vp9->is_10bit))
++	if (codec_hevc_use_mmu(core->platform->revision, &vp9->common))
+ 		codec_hevc_fill_mmu_map(sess, &vp9->common,
+-					&vp9->cur_frame->vbuf->vb2_buf,
+-					vp9->is_10bit);
++					vp9->cur_frame->index, vp9->is_10bit);
+ 
+ 	intra_only = param->p.show_frame ? 0 : param->p.intra_only;
+ 
+@@ -1683,14 +1706,15 @@ static void codec_vp9_resume(struct amvdec_session *sess)
+ 
+ 	mutex_lock(&vp9->lock);
+ 
+-	if (codec_hevc_setup_buffers(sess, &vp9->common, vp9->is_10bit)) {
++	if (codec_hevc_setup_buffers(sess, &vp9->common, vp9->is_10bit,
++				     VP9_NUM_PICS)) {
+ 		mutex_unlock(&vp9->lock);
+ 		amvdec_abort(sess);
+ 		return;
+ 	}
+ 
+ 	codec_vp9_setup_workspace(sess, vp9);
+-	codec_hevc_setup_decode_head(sess, vp9->is_10bit);
++	codec_hevc_setup_decode_head(sess, &vp9->common, vp9->is_10bit);
+ 	codec_vp9_process_lf(vp9);
+ 	codec_vp9_process_frame(sess);
+ 
+@@ -1801,12 +1825,15 @@ static void codec_vp9_show_existing_frame(struct amvdec_session *sess)
+ 		frame->show = 1;
+ 		frame->done = 1;
+ 		vp9->frames_num--;
+-	} else if (frame) {
++	} else if (frame && frame->vbuf) {
+ 		/* Once more, which is only possible if the client has returned the same memory */
+ 		vbuf = v4l2_m2m_dst_buf_remove_by_idx(sess->m2m_ctx,
+-						      frame->index);
+-		if (vbuf && vb2_dma_contig_plane_dma_addr(&vbuf->vb2_buf, 0) !=
+-			    vp9->common.slots[frame->index].y) {
++						      frame->vbuf->vb2_buf.index);
++		if (vbuf &&
++		    (vb2_dma_contig_plane_dma_addr(&vbuf->vb2_buf, 0) !=
++		     frame->paddr[0] ||
++		     vb2_dma_contig_plane_dma_addr(&vbuf->vb2_buf, 1) !=
++		     frame->paddr[1])) {
+ 			v4l2_m2m_buf_queue(sess->m2m_ctx, vbuf);
+ 			vbuf = NULL;
+ 		}
+@@ -2671,7 +2698,10 @@ static irqreturn_t codec_vp9_threaded_isr(struct amvdec_session *sess)
+ 		 * krome mutex_unlock net, poetomu vyhodim srazu.
+ 		 */
+ 		mutex_unlock(&vp9->lock);
+-		amvdec_src_change(sess, w, h, 16, bd);
++		/* h96 0082: hidden pictures keep their CAPTURE buffers, references do not */
++		amvdec_src_change(sess, w, h,
++				  codec_hevc_want_fbc(sess, w, h, bd == 10) ?
++				  VP9_NUM_PICS : 16, bd);
+ 		return IRQ_HANDLED;
+ 	}
+ 

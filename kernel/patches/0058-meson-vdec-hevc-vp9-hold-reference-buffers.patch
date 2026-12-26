@@ -1,0 +1,839 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0058] meson-vdec: hevc, vp9: a buffer is free when nothing refers to it
+
+The client gets a CAPTURE buffer back as soon as the picture is due, and may queue it again at
+once. Later pictures may still be predicted from it. HEVC took the first buffer of the queue for
+the next picture, whatever was in it, and wrote over references; VP9 had a check of its own that
+did not cover all cases.
+
+Both now use the same code: a buffer that still holds a reference is passed over, and one that is
+too small for the stream goes back with an error. The addresses of the references are those the
+pictures were written to. That makes V4L2_MEMORY_DMABUF possible, where the client may queue other
+memory under the same number, or the same memory under another one: imported buffers are held for
+as long as the picture is needed. Buffers with both planes in one dma-buf, as Android's gralloc
+allocates them, get their chroma address calculated from the size.
+
+This is what the direct output of 4K video in the Android component builds upon: the decoder
+writes straight into the buffers of the screen.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc.c b/drivers/staging/media/meson/vdec/codec_hevc.c
+index 486aa9554..0759c42db 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -492,6 +492,15 @@ codec_hevc_get_next_ready_frame(struct codec_hevc *hevc)
+ 	return ret;
+ }
+ 
++/* h96 0058: nothing refers to the picture any more, its buffer can be written again */
++static void codec_hevc_free_frame(struct codec_hevc *hevc,
++				  struct hevc_frame *frame)
++{
++	list_del(&frame->list);
++	codec_hevc_put_buf(&hevc->common, frame->vbuf->vb2_buf.index);
++	kfree(frame);
++}
++
+ /* Try to output as many frames as possible */
+ static void codec_hevc_show_frames(struct amvdec_session *sess)
+ {
+@@ -517,8 +526,7 @@ static void codec_hevc_show_frames(struct amvdec_session *sess)
+ 		if (tmp->referenced || tmp->show)
+ 			continue;
+ 
+-		list_del(&tmp->list);
+-		kfree(tmp);
++		codec_hevc_free_frame(hevc, tmp);
+ 	}
+ }
+ 
+@@ -734,10 +742,8 @@ static void __codec_hevc_flush_output(struct amvdec_session *sess)
+ 		hevc->frames_num--;
+ 	}
+ 
+-	list_for_each_entry_safe(tmp, n, &hevc->ref_frames_list, list) {
+-		list_del(&tmp->list);
+-		kfree(tmp);
+-	}
++	list_for_each_entry_safe(tmp, n, &hevc->ref_frames_list, list)
++		codec_hevc_free_frame(hevc, tmp);
+ 
+ 	/* h96 0057: both were in the list that has just been freed */
+ 	hevc->cur_frame = NULL;
+@@ -807,7 +813,12 @@ codec_hevc_prepare_new_frame(struct amvdec_session *sess)
+ 	if (!new_frame)
+ 		return NULL;
+ 
+-	vbuf = v4l2_m2m_dst_buf_remove(sess->m2m_ctx);
++	/*
++	 * h96 0058: not simply the first one of the queue. The client gives a buffer back
++	 * as soon as the picture was shown, and later pictures may still be predicted
++	 * from it: the new one was written over their reference.
++	 */
++	vbuf = codec_hevc_get_buf(sess, &hevc->common);
+ 	if (!vbuf) {
+ 		dev_err(sess->core->dev, "No dst buffer available\n");
+ 		kfree(new_frame);
+@@ -1408,6 +1419,8 @@ static int codec_hevc_process_segment(struct amvdec_session *sess)
+ 		hevc->cur_frame = codec_hevc_prepare_new_frame(sess);
+ 		if (!hevc->cur_frame)
+ 			return -1;
++
++		codec_hevc_update_table(sess, &hevc->common, hevc->is_10bit);
+ 	} else if (!hevc->cur_frame) {
+ 		/* h96 0057: the beginning of this picture is lost, nowhere to write */
+ 		codec_hevc_skip_segment(core);
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc_common.c b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+index 31c0c114c..6fa60d86e 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+@@ -64,121 +64,117 @@ void codec_hevc_setup_decode_head(struct amvdec_session *sess, int is_10bit)
+ }
+ EXPORT_SYMBOL_GPL(codec_hevc_setup_decode_head);
+ 
+-static void codec_hevc_setup_buffers_gxbb(struct amvdec_session *sess,
+-					  struct codec_hevc_common *comm,
+-					  int is_10bit)
++/* Where the hardware reads the picture of this slot from; false if there was none yet */
++static bool codec_hevc_slot_addr(struct amvdec_session *sess,
++				 struct codec_hevc_common *comm,
++				 unsigned int idx, int is_10bit,
++				 dma_addr_t *y, dma_addr_t *uv)
++{
++	const u32 revision = sess->core->platform->revision;
++
++	if (codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit)) {
++		/* references are the decoder's own buffers, not the client's */
++		if (codec_hevc_use_mmu(revision, sess->pixfmt_cap, is_10bit))
++			*y = comm->mmu_header_paddr[idx];
++		else
++			*y = comm->fbc_buffer_paddr[idx];
++		*uv = 0;
++		return true;
++	}
++
++	if (!comm->slots[idx].y)
++		return false;
++
++	*y = comm->slots[idx].y;
++	*uv = comm->slots[idx].uv;
++	return true;
++}
++
++static void codec_hevc_clear_refs(struct amvdec_core *core)
+ {
+-	struct amvdec_core *core = sess->core;
+-	struct v4l2_m2m_buffer *buf;
+-	u32 buf_num = v4l2_m2m_num_dst_bufs_ready(sess->m2m_ctx);
+-	dma_addr_t buf_y_paddr = 0;
+-	dma_addr_t buf_uv_paddr = 0;
+-	u32 idx = 0;
+-	u32 val;
+ 	int i;
+ 
+-	amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CONF_ADDR, 0);
++	amvdec_write_dos(core, HEVCD_MPP_ANC_CANVAS_ACCCONFIG_ADDR, 1);
++	for (i = 0; i < 32; ++i)
++		amvdec_write_dos(core, HEVCD_MPP_ANC_CANVAS_DATA_ADDR, 0);
++}
+ 
+-	v4l2_m2m_for_each_dst_buf(sess->m2m_ctx, buf) {
+-		struct vb2_buffer *vb = &buf->vb.vb2_buf;
++static void codec_hevc_write_table_gxbb(struct amvdec_session *sess,
++					struct codec_hevc_common *comm,
++					int is_10bit)
++{
++	struct amvdec_core *core = sess->core;
++	bool fbc = codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit);
++	unsigned int idx, n, written = 0;
++	dma_addr_t y = 0, uv = 0;
++	u32 val = 0;
+ 
+-		idx = vb->index;
++	amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CONF_ADDR, 0);
+ 
+-		if (codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit))
+-			buf_y_paddr = comm->fbc_buffer_paddr[idx];
+-		else
+-			buf_y_paddr = vb2_dma_contig_plane_dma_addr(vb, 0);
++	n = min(sess->num_dst_bufs, (unsigned int)MAX_REF_PIC_NUM);
++	for (idx = 0; idx < n; ++idx) {
++		if (!codec_hevc_slot_addr(sess, comm, idx, is_10bit, &y, &uv))
++			continue;
+ 
+-		if (codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit)) {
+-			val = buf_y_paddr | (idx << 8) | 1;
+-			amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CMD_ADDR,
+-					 val);
+-		} else {
+-			buf_uv_paddr = codec_hevc_chroma_paddr(sess, vb);
+-			val = buf_y_paddr | ((idx * 2) << 8) | 1;
+-			amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CMD_ADDR,
+-					 val);
+-			val = buf_uv_paddr | ((idx * 2 + 1) << 8) | 1;
++		val = y | ((fbc ? idx : idx * 2) << 8) | 1;
++		amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CMD_ADDR, val);
++		if (!fbc)
+ 			amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CMD_ADDR,
+-					 val);
+-		}
++					 uv | ((idx * 2 + 1) << 8) | 1);
++		written++;
+ 	}
+ 
+-	if (codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit))
+-		val = buf_y_paddr | (idx << 8) | 1;
+-	else
+-		val = buf_y_paddr | ((idx * 2) << 8) | 1;
+-
+ 	/* Fill the remaining unused slots with the last buffer's Y addr */
+-	for (i = buf_num; i < MAX_REF_PIC_NUM; ++i)
++	for (; written < MAX_REF_PIC_NUM; ++written)
+ 		amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CMD_ADDR, val);
+ 
+ 	amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CONF_ADDR, 1);
+-	amvdec_write_dos(core, HEVCD_MPP_ANC_CANVAS_ACCCONFIG_ADDR, 1);
+-	for (i = 0; i < 32; ++i)
+-		amvdec_write_dos(core, HEVCD_MPP_ANC_CANVAS_DATA_ADDR, 0);
++	codec_hevc_clear_refs(core);
+ }
+ 
+-static void codec_hevc_setup_buffers_gxl(struct amvdec_session *sess,
+-					 struct codec_hevc_common *comm,
+-					 int is_10bit)
++static void codec_hevc_write_table_gxl(struct amvdec_session *sess,
++				       struct codec_hevc_common *comm,
++				       int is_10bit)
+ {
+ 	struct amvdec_core *core = sess->core;
+-	struct vb2_queue *q = &sess->m2m_ctx->cap_q_ctx.q;
+-	u32 pixfmt_cap = sess->pixfmt_cap;
+-	const u32 revision = core->platform->revision;
+-	dma_addr_t last_y = 0, last_uv = 0;
++	bool fbc = codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit);
++	dma_addr_t y = 0, uv = 0;
+ 	unsigned int idx, n;
+-	int i;
+ 
+ 	amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CONF_ADDR,
+ 			 BIT(2) | BIT(1));
+ 
+ 	/*
+-	 * h96 05.09.2026 (Variant B): таблица референсов ANC2AXI пишется
+-	 * автоинкрементом в ПОРЯДКЕ обхода, а референсы читаются по
+-	 * vb->index. Заполняем слот для КАЖДОГО индекса DPB, иначе поздний
+-	 * seek-буфер получает stale-референс -> чёрно-белые квадраты на P/B.
+-	 * 8-бит NV12M: адрес из импортного DMABUF только если он замаплен
+-	 * (vb2_plane_cookie != NULL); незаквешенный слот -> carry-forward
+-	 * (fw его не читает как активный референс).
++	 * The table is written with auto-increment and read by the index of the buffer
++	 * (h96, 05.09.2026), so every index needs an entry. One that never held a picture
++	 * is not a reference either; it gets the address of its neighbour rather than 0.
+ 	 */
+ 	n = min(sess->num_dst_bufs, (unsigned int)MAX_REF_PIC_NUM);
+-	for (idx = 0; idx < n; ++idx) {
+-		struct vb2_buffer *vb = vb2_get_buffer(q, idx);
+-		dma_addr_t buf_y_paddr = 0;
+-		dma_addr_t buf_uv_paddr = 0;
+-
+-		if (codec_hevc_use_downsample(pixfmt_cap, is_10bit)) {
+-			if (codec_hevc_use_mmu(revision, pixfmt_cap, is_10bit))
+-				buf_y_paddr = comm->mmu_header_paddr[idx];
+-			else
+-				buf_y_paddr = comm->fbc_buffer_paddr[idx];
+-			if (!codec_hevc_use_fbc(pixfmt_cap, is_10bit) &&
+-			    vb && vb2_plane_cookie(vb, 0))
+-				buf_uv_paddr = codec_hevc_chroma_paddr(sess, vb);
+-		} else if (vb && vb2_plane_cookie(vb, 0)) {
+-			buf_y_paddr = vb2_dma_contig_plane_dma_addr(vb, 0);
+-			buf_uv_paddr = codec_hevc_chroma_paddr(sess, vb);
+-			last_y = buf_y_paddr;
+-			last_uv = buf_uv_paddr;
+-		} else {
+-			buf_y_paddr = last_y;
+-			buf_uv_paddr = last_uv;
+-		}
++	for (idx = 0; idx < n; ++idx)
++		if (codec_hevc_slot_addr(sess, comm, idx, is_10bit, &y, &uv))
++			break;
+ 
+-		amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_DATA,
+-				 buf_y_paddr >> 5);
++	for (idx = 0; idx < n; ++idx) {
++		codec_hevc_slot_addr(sess, comm, idx, is_10bit, &y, &uv);
+ 
+-		if (!codec_hevc_use_fbc(pixfmt_cap, is_10bit))
++		amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_DATA, y >> 5);
++		if (!fbc)
+ 			amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_DATA,
+-					 buf_uv_paddr >> 5);
++					 uv >> 5);
+ 	}
+ 
+ 	amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CONF_ADDR, 1);
+-	amvdec_write_dos(core, HEVCD_MPP_ANC_CANVAS_ACCCONFIG_ADDR, 1);
+-	for (i = 0; i < 32; ++i)
+-		amvdec_write_dos(core, HEVCD_MPP_ANC_CANVAS_DATA_ADDR, 0);
++	codec_hevc_clear_refs(core);
++}
++
++static void codec_hevc_write_table(struct amvdec_session *sess,
++				   struct codec_hevc_common *comm,
++				   int is_10bit)
++{
++	if (sess->core->platform->revision == VDEC_REVISION_GXBB)
++		codec_hevc_write_table_gxbb(sess, comm, is_10bit);
++	else
++		codec_hevc_write_table_gxl(sess, comm, is_10bit);
+ }
+ 
+ void codec_hevc_free_mmu_headers(struct amvdec_session *sess,
+@@ -315,7 +311,7 @@ int codec_hevc_setup_buffers(struct amvdec_session *sess,
+ {
+ 	struct amvdec_core *core = sess->core;
+ 	struct device *dev = core->dev;
+-	int ret;
++	int i, ret;
+ 
+ 	/*
+ 	 * h96 0055: a resolution change inside a session comes through here again.
+@@ -346,70 +342,128 @@ int codec_hevc_setup_buffers(struct amvdec_session *sess,
+ 			return ret;
+ 	}
+ 
+-	if (core->platform->revision == VDEC_REVISION_GXBB)
+-		codec_hevc_setup_buffers_gxbb(sess, comm, is_10bit);
+-	else
+-		codec_hevc_setup_buffers_gxl(sess, comm, is_10bit);
++	/*
++	 * h96 0058: the client may have allocated new buffers under the old indices. What
++	 * is still needed keeps its memory, the rest is unknown until it is used again.
++	 */
++	for (i = 0; i < MAX_REF_PIC_NUM; ++i) {
++		if (comm->slots[i].in_use)
++			continue;
++		comm->slots[i].y = 0;
++		comm->slots[i].uv = 0;
++	}
++
++	/* the decoder's own buffers (10 bit) are known now, others with the first picture */
++	comm->slots_changed = true;
++	if (codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit))
++		codec_hevc_write_table(sess, comm, is_10bit);
+ 
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(codec_hevc_setup_buffers);
+ 
+-/*
+- * h96 0027 (12.09.2026): perezapis' TOL'KO tablicy referensov ANC2AXI, BEZ
+- * kakih-libo allokacij.
+- *
+- * ZACHEM. Tablica pishetsya avtoinkrementom celikom, po odnomu slotu na indeks
+- * DPB. Slot dlya indeksa, kotoryj na moment proshloj zapisi eshche ne byl
+- * zamaplen (vb2_plane_cookie() == NULL), poluchil carry-forward - adres CHUZHOGO
+- * bufera (vetka last_y/last_uv v codec_hevc_setup_buffers_gxl, kommentarij
+- * "Variant B" ot 05.09.2026). Kadr v takoj bufer zapishetsya verno
+- * (codec_vp9_set_sao daet nastoyashchij adres zapisi), a vot posleduyushchie
+- * kadry prochtut ego kak REFERENS po chuzhomu adresu - eto i est' kvadraty /
+- * vertikal'nye polosy musora. U H264 dyru zakryvaet .program_capture_buf
+- * (amvdec_reprogram_canvas_slot), u VP9 takogo puti do sih por ne bylo.
+- *
+- * POCHEMU NEL'ZYA prosto pozvat' codec_hevc_setup_buffers(): na 10-bit ona
+- * uhodit v codec_hevc_alloc_fbc_buffers(), a ta perezapisyvaet
+- * comm->fbc_buffer_vaddr[] ne osvobozhdaya staroe - tech' po celomu FBC-naboru
+- * na kazhdyj vyzov iz goryachego puti QBUF.
+- *
+- * OGRANICHENIE (soznatel'noe). Vyhodim srazu, esli ispol'zuyutsya MMU/FBC/
+- * downsample, t.e. na 10-bit. Tam adres beretsya iz comm->fbc_buffer_paddr[idx]
+- * / mmu_header_paddr[idx] PO INDEKSU i carry-forward nevozmozhen v printsipe,
+- * tak chto chinit' nechego; zato my garantirovanno ne chitaem hranilishche,
+- * kotoroe moglo byt' ne vydeleno. Na GXM (revision < G12A) use_mmu vsegda 0,
+- * a use_fbc/use_downsample == is_10bit, poetomu dlya 8-bit NV12M eto chistyj
+- * MMIO iz adresov vb2 - bez allokacij, bez chteniya comm->*.
+- *
+- * BEZOPASNOST' POVTORA: maping bufera v vb2 v predelah sessii monotonen, tak
+- * chto povtornyj prohod mozhet tol'ko zamenit' carry-forward na nastoyashchij
+- * adres, no nikogda naoborot.
+- *
+- * KOGDA ZVAT': tol'ko kogda proshivka NE dekodiruet. Posledovatel'nost' zdes'
+- * zavershaetsya obnuleniem 32 slotov ANC_CANVAS_DATA, poetomu posle nee
+- * obyazatelen povtornyj codec_vp9_set_refs()/set_mc(). Edinstvennaya tochka
+- * vyzova - nachalo codec_vp9_process_frame(), gde proshivka stoit na
+- * VP9_HEAD_PARSER_DONE i zhdet nashego otveta.
+- */
+-void codec_hevc_refresh_buffers(struct amvdec_session *sess,
+-				struct codec_hevc_common *comm,
+-				int is_10bit)
++bool codec_hevc_update_table(struct amvdec_session *sess,
++			     struct codec_hevc_common *comm,
++			     int is_10bit)
+ {
+-	struct amvdec_core *core = sess->core;
++	if (!comm->slots_changed)
++		return false;
+ 
+-	if (codec_hevc_use_mmu(core->platform->revision, sess->pixfmt_cap,
+-			       is_10bit) ||
+-	    codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit) ||
+-	    codec_hevc_use_fbc(sess->pixfmt_cap, is_10bit))
+-		return;
++	comm->slots_changed = false;
++	if (codec_hevc_use_downsample(sess->pixfmt_cap, is_10bit))
++		return false;	/* the decoder's own buffers do not move */
+ 
+-	if (core->platform->revision == VDEC_REVISION_GXBB)
+-		codec_hevc_setup_buffers_gxbb(sess, comm, is_10bit);
+-	else
+-		codec_hevc_setup_buffers_gxl(sess, comm, is_10bit);
++	codec_hevc_write_table(sess, comm, is_10bit);
++	return true;
++}
++EXPORT_SYMBOL_GPL(codec_hevc_update_table);
++
++static bool codec_hevc_buf_in_use(struct codec_hevc_common *comm,
++				  struct vb2_buffer *vb)
++{
++	dma_addr_t y = vb2_dma_contig_plane_dma_addr(vb, 0);
++	unsigned int i;
++
++	for (i = 0; i < MAX_REF_PIC_NUM; ++i) {
++		if (comm->slots[i].in_use &&
++		    (i == vb->index || comm->slots[i].y == y))
++			return true;
++	}
++
++	return false;
++}
++
++struct vb2_v4l2_buffer *codec_hevc_get_buf(struct amvdec_session *sess,
++					   struct codec_hevc_common *comm)
++{
++	unsigned int i, n = v4l2_m2m_num_dst_bufs_ready(sess->m2m_ctx);
++	struct vb2_v4l2_buffer *vbuf;
++
++	/* Once around the queue: what cannot be used now goes back to its end */
++	while (n-- && (vbuf = v4l2_m2m_dst_buf_remove(sess->m2m_ctx))) {
++		struct vb2_buffer *vb = &vbuf->vb2_buf;
++		struct codec_hevc_slot *slot;
++		dma_addr_t y, uv;
++
++		if (codec_hevc_buf_in_use(comm, vb)) {
++			v4l2_m2m_buf_queue(sess->m2m_ctx, vbuf);
++			continue;
++		}
++
++		if (vb->index >= MAX_REF_PIC_NUM ||
++		    !amvdec_capture_buf_fits(sess, vb)) {
++			dev_err_ratelimited(sess->core->dev,
++					    "h96: CAPTURE buffer %u is of no use for %ux%u\n",
++					    vb->index, sess->width,
++					    sess->height);
++			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
++			continue;
++		}
++
++		slot = &comm->slots[vb->index];
++		y = vb2_dma_contig_plane_dma_addr(vb, 0);
++		uv = codec_hevc_chroma_paddr(sess, vb);
++		if (slot->y != y || slot->uv != uv) {
++			slot->y = y;
++			slot->uv = uv;
++			comm->slots_changed = true;
++		}
++
++		for (i = 0; i < ARRAY_SIZE(slot->dbuf); ++i) {
++			slot->dbuf[i] = vb->planes[i].dbuf;
++			if (slot->dbuf[i])
++				get_dma_buf(slot->dbuf[i]);
++		}
++		slot->in_use = true;
++
++		return vbuf;
++	}
++
++	return NULL;
++}
++EXPORT_SYMBOL_GPL(codec_hevc_get_buf);
++
++void codec_hevc_put_buf(struct codec_hevc_common *comm, unsigned int index)
++{
++	struct codec_hevc_slot *slot = &comm->slots[index];
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(slot->dbuf); ++i) {
++		if (slot->dbuf[i])
++			dma_buf_put(slot->dbuf[i]);
++		slot->dbuf[i] = NULL;
++	}
++	slot->in_use = false;
++}
++EXPORT_SYMBOL_GPL(codec_hevc_put_buf);
++
++bool codec_hevc_no_buf_to_come(struct amvdec_session *sess)
++{
++	struct vb2_queue *q = &sess->m2m_ctx->cap_q_ctx.q;
++
++	return atomic_read(&q->owned_by_drv_count) >= sess->num_dst_bufs;
+ }
+-EXPORT_SYMBOL_GPL(codec_hevc_refresh_buffers);
++EXPORT_SYMBOL_GPL(codec_hevc_no_buf_to_come);
+ 
+ void codec_hevc_fill_mmu_map(struct amvdec_session *sess,
+ 			     struct codec_hevc_common *comm,
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc_common.h b/drivers/staging/media/meson/vdec/codec_hevc_common.h
+index 8e32a474b..e87470eac 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.h
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.h
+@@ -43,7 +43,30 @@ extern const u16 vdec_hevc_parser_cmd[VDEC_HEVC_PARSER_CMD_LEN];
+ 
+ #define MAX_REF_PIC_NUM	24
+ 
++/**
++ * struct codec_hevc_slot - the picture in one CAPTURE buffer, as the decoder sees it
++ *
++ * h96 0058: other pictures are predicted from the memory this one was written to, and that
++ * must not depend on the client. It gets the buffer back as soon as the picture is due, may
++ * queue it again at once, and with V4L2_MEMORY_DMABUF even with other memory, or the same
++ * memory under another index.
++ *
++ * @y: address of the luma; the hardware's table of references holds the same
++ * @uv: address of the chroma
++ * @dbuf: imported memory, held for as long as the picture is needed
++ * @in_use: the picture is being decoded, not shown yet, or a reference
++ */
++struct codec_hevc_slot {
++	dma_addr_t y;
++	dma_addr_t uv;
++	struct dma_buf *dbuf[2];
++	bool in_use;
++};
++
+ struct codec_hevc_common {
++	struct codec_hevc_slot slots[MAX_REF_PIC_NUM];
++	bool	   slots_changed;	/* the hardware's table is out of date */
++
+ 	void      *fbc_buffer_vaddr[MAX_REF_PIC_NUM];
+ 	dma_addr_t fbc_buffer_paddr[MAX_REF_PIC_NUM];
+ 	u32	   fbc_buffer_size;
+@@ -88,13 +111,33 @@ int codec_hevc_setup_buffers(struct amvdec_session *sess,
+ 			     struct codec_hevc_common *comm,
+ 			     int is_10bit);
+ 
+-/*
+- * h96 0027: perezapisat' tablicu referensov ANC2AXI BEZ allokacij. Podrobnosti,
+- * ogranicheniya i trebovaniya k momentu vyzova - v .c.
++/**
++ * codec_hevc_get_buf() - Take a CAPTURE buffer for the next picture
++ *
++ * Buffers with pictures that are still needed are passed over, and those that are too small
++ * for the stream are returned with an error. The caller must call codec_hevc_put_buf() when
++ * nothing refers to the picture any more.
++ *
++ * Returns NULL if there is no such buffer at the moment.
++ */
++struct vb2_v4l2_buffer *codec_hevc_get_buf(struct amvdec_session *sess,
++					   struct codec_hevc_common *comm);
++void codec_hevc_put_buf(struct codec_hevc_common *comm, unsigned int index);
++
++/* No buffer is with the client: waiting for one would be waiting for ever */
++bool codec_hevc_no_buf_to_come(struct amvdec_session *sess);
++
++/**
++ * codec_hevc_update_table() - Tell the hardware where the pictures are
++ *
++ * To be called for every new picture, after codec_hevc_get_buf() and before its references
++ * are set: writing the table clears them. The firmware must be waiting for our answer.
++ *
++ * Returns true if the table had to be written.
+  */
+-void codec_hevc_refresh_buffers(struct amvdec_session *sess,
+-				struct codec_hevc_common *comm,
+-				int is_10bit);
++bool codec_hevc_update_table(struct amvdec_session *sess,
++			     struct codec_hevc_common *comm,
++			     int is_10bit);
+ 
+ void codec_hevc_fill_mmu_map(struct amvdec_session *sess,
+ 			     struct codec_hevc_common *comm,
+diff --git a/drivers/staging/media/meson/vdec/codec_vp9.c b/drivers/staging/media/meson/vdec/codec_vp9.c
+index dc1f489fe..15a0c613b 100644
+--- a/drivers/staging/media/meson/vdec/codec_vp9.c
++++ b/drivers/staging/media/meson/vdec/codec_vp9.c
+@@ -485,21 +485,6 @@ struct codec_vp9 {
+ 	 */
+ 	bool frame_pending;
+ 
+-	/*
+-	 * Bitovaya maska CAPTURE-slotov, ch'ya zapis' v tablice ANC2AXI mozhet
+-	 * byt' carry-forward (chuzhoj adres): bufer prishel POSLE togo, kak
+-	 * tablica byla napisana. Vystavlyaetsya v .program_capture_buf (tam
+-	 * tol'ko bit, nikakogo MMIO), gasitsya v process_frame - v tot moment,
+-	 * kogda proshivka garantirovanno ne dekodiruet.
+-	 *
+-	 * h96 0028 (13.09.2026): dostup TOL'KO atomarnymi operaciyami. Stavitsya
+-	 * iz vdec_vb2_buf_queue() (sess->lock), gasitsya iz treda preryvaniya
+-	 * (vp9->lock) - obshchej blokirovki u etih dvuh putej net, poetomu
+-	 * obychnyj |= / = 0 teryal by bit, vystavlennyj parallel'nym QBUF, a
+-	 * poteryannyj bit = slot navsegda ostaetsya s chuzhim adresom.
+-	 */
+-	unsigned long anc_dirty;
+-
+ 	/*
+ 	 * Nomer pokoleniya formata: +1 na kazhdyj src_change. Nuzhen, chtoby v
+ 	 * zhurnale bylo vidno, k kakoj imenno geometrii otnositsya parkovka.
+@@ -720,6 +705,14 @@ static const u8 *codec_vp9_eos_sequence(u32 *len)
+ 	return vp9_eos_sequence;
+ }
+ 
++/* h96 0058: nothing refers to the picture any more, its buffer can be written again */
++static void codec_vp9_free_frame(struct codec_vp9 *vp9, struct vp9_frame *frame)
++{
++	list_del(&frame->list);
++	codec_hevc_put_buf(&vp9->common, frame->index);
++	kfree(frame);
++}
++
+ static void codec_vp9_flush_output(struct amvdec_session *sess)
+ {
+ 	struct codec_vp9 *vp9 = sess->priv;
+@@ -737,8 +730,7 @@ static void codec_vp9_flush_output(struct amvdec_session *sess)
+ 			vp9->frames_num--;
+ 		}
+ 
+-		list_del(&tmp->list);
+-		kfree(tmp);
++		codec_vp9_free_frame(vp9, tmp);
+ 	}
+ 
+ 	/*
+@@ -1433,8 +1425,6 @@ static struct vp9_frame *codec_vp9_get_new_frame(struct amvdec_session *sess,
+ 	struct vb2_v4l2_buffer *vbuf;
+ 	struct vp9_frame *new_frame;
+ 
+-	int tries;
+-
+ 	*why = VP9_NF_OK;
+ 
+ 	new_frame = kzalloc_obj(*new_frame);
+@@ -1443,60 +1433,14 @@ static struct vp9_frame *codec_vp9_get_new_frame(struct amvdec_session *sess,
+ 		return NULL;
+ 	}
+ 
+-	vbuf = v4l2_m2m_dst_buf_remove(sess->m2m_ctx);
++	vbuf = codec_hevc_get_buf(sess, &vp9->common);
+ 	if (!vbuf) {
+-		dev_err_ratelimited(sess->core->dev, "No dst buffer available\n");
+ 		kfree(new_frame);
+ 		*why = codec_vp9_starvation_is_final(sess, vp9) ?
+ 			VP9_NF_IMPOSSIBLE : VP9_NF_STARVED;
+ 		return NULL;
+ 	}
+ 
+-	/*
+-	 * 01.09.2026: dobavlen schetchik popytok.
+-	 *
+-	 * Cikl vrashchaet ochered: izymaet odin bufer i vozvrashchaet
+-	 * predydushchij, poetomu dlina ocheredi ne ubyvaet i uslovie
+-	 * v4l2_m2m_dst_buf_remove() == NULL ne nastupaet. Kogda VSE bufery
+-	 * uderzhany kak referensy - a posle pravki rm_noshow_frame oni
+-	 * uderzhivayutsya dolshe - cikl stanovitsya vechnym, prichem krutitsya
+-	 * on v trede preryvaniya s zazhatym vp9->lock. Zavisanie bez edinoj
+-	 * zapisi v zhurnal.
+-	 */
+-	tries = sess->num_dst_bufs + 1;
+-	while (codec_vp9_get_frame_by_idx(vp9, vbuf->vb2_buf.index)) {
+-		struct vb2_v4l2_buffer *old_vbuf = vbuf;
+-
+-		if (--tries <= 0) {
+-			dev_err_ratelimited(sess->core->dev,
+-				"Vse dst-bufery uderzhany kak referensy VP9\n");
+-			v4l2_m2m_buf_queue(sess->m2m_ctx, old_vbuf);
+-			kfree(new_frame);
+-			/*
+-			 * h96 0027: eto VTOROJ i, v ustanovivshemsya rezhime,
+-			 * BOLEE CHASTYJ vyhod. Ochered' ne pusta, no kazhdyj
+-			 * bufer v nej kodek vse eshche otslezhivaet (cikl
+-			 * vrashchaet ochered', ne ukorachivaya ee). Zhdat' tut
+-			 * tak zhe osmyslenno, kak i pri pustoj ocheredi - pri
+-			 * uslovii, chto hot' odin bufer u userspace.
+-			 */
+-			*why = codec_vp9_starvation_is_final(sess, vp9) ?
+-				VP9_NF_IMPOSSIBLE : VP9_NF_STARVED;
+-			return NULL;
+-		}
+-
+-		vbuf = v4l2_m2m_dst_buf_remove(sess->m2m_ctx);
+-		v4l2_m2m_buf_queue(sess->m2m_ctx, old_vbuf);
+-		if (!vbuf) {
+-			dev_err_ratelimited(sess->core->dev,
+-					    "No dst buffer available\n");
+-			kfree(new_frame);
+-			*why = codec_vp9_starvation_is_final(sess, vp9) ?
+-				VP9_NF_IMPOSSIBLE : VP9_NF_STARVED;
+-			return NULL;
+-		}
+-	}
+-
+ 	new_frame->vbuf = vbuf;
+ 	new_frame->index = vbuf->vb2_buf.index;
+ 	new_frame->intra_only = param->p.intra_only;
+@@ -1545,8 +1489,7 @@ static void codec_vp9_rm_noshow_frame(struct amvdec_session *sess)
+ 
+ 		pr_debug("rm noshow: %u\n", tmp->index);
+ 		v4l2_m2m_buf_queue(sess->m2m_ctx, tmp->vbuf);
+-		list_del(&tmp->list);
+-		kfree(tmp);
++		codec_vp9_free_frame(vp9, tmp);
+ 		vp9->frames_num--;
+ 		return;
+ 	}
+@@ -1624,23 +1567,8 @@ static void codec_vp9_process_frame(struct amvdec_session *sess)
+ 	/* dolg pered proshivkoj budet pogashen nizhe, v konce etoj funkcii */
+ 	vp9->frame_pending = false;
+ 
+-	/*
+-	 * h96 0027: pochinka tablicy ANC2AXI dlya pozdno prishedshih buferov.
+-	 *
+-	 * Delaem eto NE potomu, chto kto-to zhdal bufer, a potomu chto pojavilsya
+-	 * slot, adres kotorogo v tablice mozhet byt' chuzhim (sm. anc_dirty).
+-	 * Pozdnij bufer BEZ predshestvuyushchej parkovki lechitsya tem zhe putem.
+-	 *
+-	 * Tochka vyzova vybrana tak, chtoby: (1) proshivka stoyala na
+-	 * VP9_HEAD_PARSER_DONE i garantirovanno nichego ne dekodirovala;
+-	 * (2) eto bylo DO codec_vp9_set_mc()/set_refs() - perezapis' tablicy
+-	 * zavershaetsya obnuleniem 32 slotov ANC_CANVAS_DATA, poetomu posle nee
+-	 * referensy obyazatel'no propisyvayutsya zanovo, chto nizhe i proishodit.
+-	 */
+-	if (xchg(&vp9->anc_dirty, 0)) {
+-		codec_hevc_refresh_buffers(sess, &vp9->common, vp9->is_10bit);
++	if (codec_hevc_update_table(sess, &vp9->common, vp9->is_10bit))
+ 		vp9->stats.anc_refresh++;
+-	}
+ 
+ 	pr_debug("frame %d: type: %08X; show_exist: %u; show: %u, intra_only: %u\n",
+ 		 vp9->cur_frame->index,
+@@ -1716,23 +1644,6 @@ static void codec_vp9_resume(struct amvdec_session *sess)
+ 
+ 	mutex_lock(&vp9->lock);
+ 
+-	/*
+-	 * h96 0028: gasim otmetki DO perezapisi tablicy, a ne posle nee.
+-	 *
+-	 * codec_hevc_setup_buffers() nizhe perepisyvaet tablicu ANC2AXI celikom po
+-	 * tekushchemu sostoyaniyu ocheredi, poetomu vse nakoplennye do etogo momenta
+-	 * otmetki dejstvitel'no perestayut byt' aktual'nymi. No .program_capture_buf
+-	 * vyzyvaetsya iz vdec_vb2_buf_queue() BEZ vp9->lock, tak chto QBUF mozhet
+-	 * postavit' bit imenno vo vremya etoj perezapisi - i ego slot v tablicu uzhe
+-	 * ne popadet. Esli gasit' POSLE perezapisi (kak bylo), takaya otmetka
+-	 * zatiraetsya, i slot ostaetsya s chuzhim adresom, poka ego ne pochinit
+-	 * kakoj-nibud' sleduyushchij refresh.
+-	 *
+-	 * Gasim atomarno: na etom slove rabotaet set_bit(), meshat' ego s obychnoj
+-	 * zapis'yu nel'zya.
+-	 */
+-	xchg(&vp9->anc_dirty, 0);
+-
+ 	if (codec_hevc_setup_buffers(sess, &vp9->common, vp9->is_10bit)) {
+ 		mutex_unlock(&vp9->lock);
+ 		amvdec_abort(sess);
+@@ -1814,29 +1725,10 @@ static void codec_vp9_show_frame(struct amvdec_session *sess)
+ 			continue;
+ 
+ 		pr_debug("deleting %d\n", tmp->index);
+-		list_del(&tmp->list);
+-		kfree(tmp);
++		codec_vp9_free_frame(vp9, tmp);
+ 	}
+ }
+ 
+-/*
+- * h96 0027: CAPTURE-bufer prishel ot userspace.
+- *
+- * Nikakogo MMIO zdes' net i byt' ne dolzhno - proshivka v etot moment mozhet
+- * dekodirovat'. Otmechaem slot kak podozritel'nyj; realnaya perezapis' tablicy
+- * proizojdet v process_frame(), kogda zhelezo zavedomo stoit.
+- */
+-static void codec_vp9_program_capture_buf(struct amvdec_session *sess,
+-					  struct vb2_buffer *vb)
+-{
+-	struct codec_vp9 *vp9 = sess->priv;
+-
+-	if (!vp9 || vb->index >= 32)
+-		return;
+-
+-	set_bit(vb->index, &vp9->anc_dirty);
+-}
+-
+ /*
+  * h96 0027: pogashenie dolga pered proshivkoj.
+  *
+@@ -2654,8 +2546,7 @@ static irqreturn_t codec_vp9_threaded_isr(struct amvdec_session *sess)
+ 							ftmp->vbuf);
+ 					vp9->frames_num--;
+ 				}
+-				list_del(&ftmp->list);
+-				kfree(ftmp);
++				codec_vp9_free_frame(vp9, ftmp);
+ 			}
+ 		}
+ 
+@@ -2714,6 +2605,5 @@ struct amvdec_codec_ops codec_vp9_ops = {
+ 	.drain = codec_vp9_flush_output,
+ 	.resume = codec_vp9_resume,
+ 	/* h96 0027 */
+-	.program_capture_buf = codec_vp9_program_capture_buf,
+ 	.capture_available = codec_vp9_capture_available,
+ };
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index f86a6de0d..1c1a35bb6 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -248,8 +248,8 @@ static int set_canvas_nv12m(struct amvdec_session *sess,
+  * their old size, and nothing else compares the two before the addresses reach the
+  * decoder, which writes without an IOMMU.
+  */
+-static bool amvdec_capture_buf_fits(struct amvdec_session *sess,
+-				    struct vb2_buffer *vb)
++bool amvdec_capture_buf_fits(struct amvdec_session *sess,
++			     struct vb2_buffer *vb)
+ {
+ 	unsigned long luma = (unsigned long)ALIGN(sess->width, 32) *
+ 			     ALIGN(sess->height, 32);
+@@ -264,8 +264,21 @@ static bool amvdec_capture_buf_fits(struct amvdec_session *sess,
+ 		return vb2_plane_size(vb, 1) >= luma / 4 &&
+ 		       vb2_plane_size(vb, 2) >= luma / 4;
+ 
++	/*
++	 * h96 0058: both planes in one dma-buf, as Android's gralloc allocates them. The
++	 * chroma goes behind the luma then, at the place codec_hevc_chroma_paddr() and
++	 * set_canvas_nv12m() calculate, and vb2 has only checked that the memory is there
++	 * for the length of the first plane.
++	 */
++	if (vb2_dma_contig_plane_dma_addr(vb, 0) ==
++	    vb2_dma_contig_plane_dma_addr(vb, 1))
++		return vb2_plane_size(vb, 0) >=
++		       (unsigned long)ALIGN(sess->width, 64) *
++		       ALIGN(sess->height, 32) * 3 / 2;
++
+ 	return vb2_plane_size(vb, 1) >= luma / 2;
+ }
++EXPORT_SYMBOL_GPL(amvdec_capture_buf_fits);
+ 
+ /* Buffers that were never queued (imported ones) have no memory yet: skipped */
+ bool amvdec_capture_queue_fits(struct amvdec_session *sess)
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.h b/drivers/staging/media/meson/vdec/vdec_helpers.h
+index 38c4af71e..7f4af5967 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -28,6 +28,10 @@ int amvdec_set_canvases(struct amvdec_session *sess,
+  * somebody else. Must be checked before every (re)start of the decoding.
+  */
+ bool amvdec_capture_queue_fits(struct amvdec_session *sess);
++
++/* The same for one buffer, which must be queued */
++bool amvdec_capture_buf_fits(struct amvdec_session *sess, struct vb2_buffer *vb);
++
+ /*
+  * h96: pereprogrammirovat kanvas ODNOGO CAPTURE-bufera v ego slot
+  * (reg_base + vb->index*4), PEREISPOLZUYA uzhe vydelennye slotu canvas ID

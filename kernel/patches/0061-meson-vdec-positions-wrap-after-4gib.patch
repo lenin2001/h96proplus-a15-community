@@ -1,0 +1,153 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0061] meson-vdec: positions in the stream begin again after 4 GiB
+
+The position of a packet in the stream tells which time stamp a picture gets. It is a 32-bit
+number for the driver as well as for the hardware, and begins again at 0 after 4 GiB: 23 minutes of
+4K video at 25 Mbit/s, or a long film. The driver compared the numbers. Now it looks at their
+distance.
+
+And a packet that gives no picture, because it holds only parameter sets or its first slice is
+lost, was counted as waiting until the next flush. The driver stops feeding the decoder when as
+many packets wait as there are buffers, so every such packet made that window smaller, and a
+damaged HEVC stream came to a halt in the end. The packets are decoded in their order, so what
+lies before the picture that begins now and has not begun itself never will: it is forgotten.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc.c b/drivers/staging/media/meson/vdec/codec_hevc.c
+index 1ec7315f7..569686a05 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -871,6 +871,7 @@ static int codec_hevc_prepare_new_frame(struct amvdec_session *sess)
+ 	list_add_tail(&new_frame->list, &hevc->ref_frames_list);
+ 	hevc->frames_num++;
+ 	hevc->cur_frame = new_frame;
++	amvdec_picture_begins(sess, hevc->frame_offset);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/staging/media/meson/vdec/vdec.h b/drivers/staging/media/meson/vdec/vdec.h
+index ceee080cd..eed48734c 100644
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -35,6 +35,7 @@ struct amvdec_buffer {
+  * @flags: flags from the v4l2 buffer
+  * @used_count: times this timestamp was checked for a match with a dst buffer
+  * @size: payload bytes of the packet (h96 0032: padding excluded)
++ * @begun: the picture in this packet is being decoded (h96 0061)
+  */
+ struct amvdec_timestamp {
+ 	struct list_head list;
+@@ -44,6 +45,7 @@ struct amvdec_timestamp {
+ 	u32 flags;
+ 	u32 used_count;
+ 	u32 size;
++	bool begun;
+ };
+ 
+ struct amvdec_session;
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index 1c1a35bb6..0d4f78876 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -565,6 +565,16 @@ static void set_payload(struct vb2_buffer *vb, unsigned int plane, u32 size)
+ 					       vb2_plane_size(vb, plane)));
+ }
+ 
++/*
++ * h96 0061: the positions in the stream are 32 bits long, those of the driver and those of the
++ * hardware, and begin again at 0 after 4 GiB: 23 minutes of 4K video at 25 Mbit/s, or a long
++ * film. So look at the distance, not at the numbers. Is a before b, or the same?
++ */
++static bool offset_reached(u32 a, u32 b)
++{
++	return (s32)(b - a) >= 0;
++}
++
+ static void dst_buf_done(struct amvdec_session *sess,
+ 			 struct vb2_v4l2_buffer *vbuf,
+ 			 u32 field, u64 timestamp,
+@@ -762,9 +772,10 @@ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
+ 		u32 end = tmp->offset + max_t(u32, tmp->size, 1);
+ 
+ 		if (ts_match_end) {
+-			if (end <= offset)
++			if (offset_reached(end, offset))
+ 				continue;	/* wholly before the picture */
+-			if (tmp->offset <= offset + ESPARSER_MIN_PACKET_SIZE)
++			if (offset_reached(tmp->offset,
++					   offset + ESPARSER_MIN_PACKET_SIZE))
+ 				match = tmp;
+ 			else if (tmp->used_count++ >= 32) {
+ 				list_del(&tmp->list);
+@@ -773,7 +784,7 @@ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
+ 			break;
+ 		}
+ 
+-		if (tmp->offset > offset) {
++		if (!offset_reached(tmp->offset, offset)) {
+ 			/*
+ 			 * Delete any record that remained unused for 32 match
+ 			 * checks
+@@ -850,6 +861,43 @@ void amvdec_set_par_from_dar(struct amvdec_session *sess,
+ }
+ EXPORT_SYMBOL_GPL(amvdec_set_par_from_dar);
+ 
++/*
++ * h96 0061: a packet that holds only parameter sets, or whose first slice is lost, gives no
++ * picture. It was counted as waiting until the next flush. esparser_queue() stops when as many
++ * packets wait as there are CAPTURE buffers, so every such packet made that window smaller, and a
++ * damaged stream came to a halt in the end. The packets are decoded in their order: what lies
++ * before this picture and has not begun by now never will.
++ */
++void amvdec_picture_begins(struct amvdec_session *sess, u32 offset)
++{
++	struct amvdec_timestamp *tmp, *n;
++	unsigned long flags;
++	int dropped = 0;
++
++	spin_lock_irqsave(&sess->ts_spinlock, flags);
++	list_for_each_entry_safe(tmp, n, &sess->timestamps, list) {
++		if (!offset_reached(tmp->offset + max_t(u32, tmp->size, 1),
++				    offset)) {
++			/* the same rule as in amvdec_dst_buf_done_offset() */
++			tmp->begun = true;
++			break;
++		}
++		if (tmp->begun)
++			continue;	/* decoded, will be shown later */
++		list_del(&tmp->list);
++		kfree(tmp);
++		dropped++;
++	}
++	spin_unlock_irqrestore(&sess->ts_spinlock, flags);
++
++	if (dropped) {
++		atomic_sub(dropped, &sess->esparser_queued_bufs);
++		if (!sess->stopping)
++			schedule_work(&sess->esparser_queue_work);
++	}
++}
++EXPORT_SYMBOL_GPL(amvdec_picture_begins);
++
+ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 		       u32 height, u32 dpb_size, u32 bitdepth)
+ {
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.h b/drivers/staging/media/meson/vdec/vdec_helpers.h
+index 7f4af5967..c8dc3f3fa 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -84,6 +84,14 @@ int amvdec_add_ts(struct amvdec_session *sess, u64 ts,
+ 		  struct v4l2_timecode tc, u32 offset, u32 size, u32 flags);
+ void amvdec_remove_ts(struct amvdec_session *sess, u64 ts);
+ 
++/**
++ * amvdec_picture_begins() - forget the packets that contained no picture
++ *
++ * @sess: current session
++ * @offset: position in the VIFIFO of the picture that is decoded now
++ */
++void amvdec_picture_begins(struct amvdec_session *sess, u32 offset);
++
+ /* h96 0036: probe-time workspace, see vdec_helpers.c */
+ void *amvdec_workspace_get(struct amvdec_core *core, size_t size,
+ 			   dma_addr_t *paddr);

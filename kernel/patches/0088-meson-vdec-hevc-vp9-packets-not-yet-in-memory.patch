@@ -1,0 +1,95 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0088] media: meson: vdec: hevc, vp9: do not read packets before they are in memory
+
+The parser copies every packet into a ring buffer, and the HEVC core follows its write pointer. The
+pointer is ahead of the data. If the core has nothing else to do and the memory is busy with other
+things, it reads the new packet before it is there, finds nothing in it and goes on with the next one:
+the picture is lost, and all that refer to it are wrong until the next key picture.
+
+Seen with small pictures, which are decoded faster than they are sent, and only while the display was
+on: 640x360, 200 pictures, 5 of 80 runs were wrong. With this patch none of 80.
+
+Show a packet to the core when the parser has written all of it.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/esparser.c b/drivers/staging/media/meson/vdec/esparser.c
+index 4682a6152..e9e15d630 100644
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -197,6 +197,7 @@ static int esparser_pad_start_code(struct amvdec_core *core,
+ static int
+ esparser_write_data(struct amvdec_core *core, dma_addr_t addr, u32 size)
+ {
++	struct amvdec_session *sess = core->cur_sess;
+ 	unsigned long left;
+ 
+ 	/*
+@@ -221,6 +222,9 @@ esparser_write_data(struct amvdec_core *core, dma_addr_t addr, u32 size)
+ 	left = wait_for_completion_timeout(&search_done, HZ / 5);
+ 	if (!left)
+ 		amvdec_write_parser(core, PARSER_FETCH_CMD, 0);
++	else if (sess->fmt_out->vdec_ops->vififo_written)
++		sess->fmt_out->vdec_ops->vififo_written(sess,
++				amvdec_read_parser(core, PARSER_VIDEO_WP));
+ 
+ 	return left;
+ }
+diff --git a/drivers/staging/media/meson/vdec/vdec.h b/drivers/staging/media/meson/vdec/vdec.h
+index 54b3aa96c..18110f223 100644
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -112,6 +112,7 @@ struct amvdec_core {
+  * @start: mandatory call when the vdec needs to initialize
+  * @stop: mandatory call when the vdec needs to stop
+  * @conf_esparser: mandatory call to let the vdec configure the ESPARSER
++ * @vififo_written: optional call when a whole packet is in the VIFIFO
+  * @vififo_level: mandatory call to get the current amount of data
+  *		  in the VIFIFO
+  */
+@@ -119,6 +120,7 @@ struct amvdec_ops {
+ 	int (*start)(struct amvdec_session *sess);
+ 	int (*stop)(struct amvdec_session *sess);
+ 	void (*conf_esparser)(struct amvdec_session *sess);
++	void (*vififo_written)(struct amvdec_session *sess, u32 wp);
+ 	u32 (*vififo_level)(struct amvdec_session *sess);
+ };
+ 
+diff --git a/drivers/staging/media/meson/vdec/vdec_hevc.c b/drivers/staging/media/meson/vdec/vdec_hevc.c
+index 480b07fb3..697024b24 100644
+--- a/drivers/staging/media/meson/vdec/vdec_hevc.c
++++ b/drivers/staging/media/meson/vdec/vdec_hevc.c
+@@ -98,14 +98,26 @@ static void vdec_hevc_conf_esparser(struct amvdec_session *sess)
+ 
+ 	/* set vififo_vbuf_rp_sel=>vdec_hevc */
+ 	amvdec_write_dos(core, DOS_GEN_CTRL0, 3 << 1);
++	/*
++	 * h96 0088: bit 3 would let the core follow the write pointer of the parser. It is ahead of
++	 * the data: when the memory is busy, a core that has nothing else to do reads the new packet
++	 * before it is there, finds no start code in it and goes on with the next one. The gap of 256
++	 * bytes (bit 29 below) is not always enough. See vdec_hevc_vififo_written().
++	 */
+ 	amvdec_write_dos(core, HEVC_STREAM_CONTROL,
+-			 amvdec_read_dos(core, HEVC_STREAM_CONTROL) | BIT(3));
++			 amvdec_read_dos(core, HEVC_STREAM_CONTROL) & ~BIT(3));
+ 	amvdec_write_dos(core, HEVC_STREAM_CONTROL,
+ 			 amvdec_read_dos(core, HEVC_STREAM_CONTROL) | 1);
+ 	amvdec_write_dos(core, HEVC_STREAM_FIFO_CTL,
+ 			 amvdec_read_dos(core, HEVC_STREAM_FIFO_CTL) | BIT(29));
+ }
+ 
++/* h96 0088: the core may read up to here */
++static void vdec_hevc_vififo_written(struct amvdec_session *sess, u32 wp)
++{
++	amvdec_write_dos(sess->core, HEVC_STREAM_WR_PTR, wp);
++}
++
+ static u32 vdec_hevc_vififo_level(struct amvdec_session *sess)
+ {
+ 	return readl_relaxed(sess->core->dos_base + HEVC_STREAM_LEVEL);
+@@ -271,5 +283,6 @@ struct amvdec_ops vdec_hevc_ops = {
+ 	.start = vdec_hevc_start,
+ 	.stop = vdec_hevc_stop,
+ 	.conf_esparser = vdec_hevc_conf_esparser,
++	.vififo_written = vdec_hevc_vififo_written,
+ 	.vififo_level = vdec_hevc_vififo_level,
+ };

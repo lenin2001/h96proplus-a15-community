@@ -162,7 +162,7 @@
       "step": 25,
       "copy": "../../dt/meson-gxm-h96proplus.dts",
       "to": "arch/arm64/boot/dts/amlogic/meson-gxm-h96proplus.dts",
-      "note": "the DTS of builds #77..#112 (sha256 e84b56b7...); compiles to the DTB installed on the maintainer's unit (26f81f59...); the dtb Makefile line comes from step 4"
+      "note": "since build #115 with the faster bus of the Wi-Fi chip (sd_emmc_a). The DTS of builds #77..#114 (sha256 e84b56b7..., DTB 26f81f59...) is in git before that, for example in commit 74901c6; the dtb Makefile line comes from step 4"
     },
     {
       "step": 26,
@@ -218,13 +218,293 @@
       "method": "apply",
       "build": "#114",
       "note": "4 to 12 MiB of video memory lost for every resolution change"
+    },
+    {
+      "step": 34,
+      "file": "0056-meson-vdec-hevc-lists-of-one-slice.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "a HEVC picture took 100 KiB in one piece for its reference lists; when there was none, the video ended"
+    },
+    {
+      "step": 35,
+      "file": "0057-meson-vdec-hevc-find-the-right-reference.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "HEVC: several mistakes in what the hardware is told about the reference pictures"
+    },
+    {
+      "step": 36,
+      "file": "0058-meson-vdec-hevc-vp9-hold-reference-buffers.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "HEVC, VP9: buffers were written again while they were still references"
+    },
+    {
+      "step": 37,
+      "file": "0059-meson-vdec-hevc-wait-for-capture-buffer.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "HEVC gave up when no CAPTURE buffer was free"
+    },
+    {
+      "step": 38,
+      "file": "0060-meson-vdec-hevc-idr-releases-earlier-pictures.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "HEVC: pictures of the old group after an IDR picture"
+    },
+    {
+      "step": 39,
+      "file": "0061-meson-vdec-positions-wrap-after-4gib.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "the decoder stopped after 4 GiB of one stream"
+    },
+    {
+      "step": 40,
+      "file": "0062-meson-vdec-h264-reset-vld-after-power-up.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "upstream backport (John O'Callaghan): H.264, the first pictures after power-up could be corrupt"
+    },
+    {
+      "step": 41,
+      "file": "0063-meson-vdec-memory-priority.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "H.264 smeared pictures and 4K was too slow when the CPU used the memory"
+    },
+    {
+      "step": 42,
+      "file": "0064-meson-vdec-h264-new-size-inside-the-stream.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "H.264: change of quality inside a stream"
+    },
+    {
+      "step": 43,
+      "file": "0065-meson-vdec-hevc-last-pictures-before-new-size.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "HEVC: the last pictures before a new size were lost"
+    },
+    {
+      "step": 44,
+      "file": "0066-mm-cma-keep-pages-still-in-use.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "upstream backport (Rik van Riel): CMA pages that are still in use are not given back; not seen on the box"
+    },
+    {
+      "step": 45,
+      "file": "0067-panfrost-gxm-never-power-off.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "the GPU came back from its first power-off with random contents: GPU faults at almost every start"
+    },
+    {
+      "step": 46,
+      "file": "0068-meson-vdec-stop-in-the-vendors-order.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "a decoder is brought to rest before its power goes; caution, no fault was seen"
+    },
+    {
+      "step": 47,
+      "file": "0069-meson-vdec-go-on-after-the-end.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "nothing moved any more after the end of a stream, for example when it was started again"
+    },
+    {
+      "step": 48,
+      "file": "0070-meson-vdec-seek-between-new-size-and-buffers.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "a seek at the moment of a change of quality"
+    },
+    {
+      "step": 49,
+      "file": "0071-meson-vdec-damaged-streams.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "damaged streams stopped the decoder for good"
+    },
+    {
+      "step": 50,
+      "file": "0072-meson-vdec-close-start-stop.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "races and leaks when a player opens, closes and stops"
+    },
+    {
+      "step": 51,
+      "file": "0073-meson-vdec-vp9-existing-frames.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "VP9 with repeated pictures (190 of 200 wrong) and in error resilient mode (57 of 62 wrong)"
+    },
+    {
+      "step": 52,
+      "file": "0074-meson-vdec-hevc-check-headers.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "HEVC: sizes and counts from the stream were used unchecked"
+    },
+    {
+      "step": 53,
+      "file": "0075-meson-vdec-esparser-answers-and-sizes.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "the stream parser: lost interrupts, packets larger than their buffer"
+    },
+    {
+      "step": 54,
+      "file": "0076-meson-vdec-paused-client-at-the-end.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "H.264 lost up to 30 pictures at the end when the player paused shortly before it"
+    },
+    {
+      "step": 55,
+      "file": "0077-meson-vdec-small-things.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "several small errors"
+    },
+    {
+      "step": 56,
+      "file": "0078-v4l2-mem2mem-wait-for-job-work.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "from the mailing list (Bin Luo): the driver's worker could write to freed memory when a player was closed"
+    },
+    {
+      "step": 57,
+      "file": "0079-meson-vdec-upright-videos.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "videos filmed upright, up to 2160x3840"
+    },
+    {
+      "step": 58,
+      "file": "0080-meson-vdec-vp9-cache-nearest-references.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "VP9: the reference cache holds the two pictures that are used most"
+    },
+    {
+      "step": 59,
+      "file": "0081-drm-meson-overlay-skip-lines-of-4k.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "a 4K picture on a 1080p screen took twice the memory bandwidth it needs"
+    },
+    {
+      "step": 60,
+      "file": "0082-meson-vdec-hevc-vp9-compressed-references.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "4K60: compressed references, a third less bandwidth"
+    },
+    {
+      "step": 61,
+      "file": "0083-meson-vdec-hevc-vp9-half-size-pictures.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "4K60: the decoder makes the picture as small as the screen shows it, and a quarter of the memory per buffer"
+    },
+    {
+      "step": 62,
+      "file": "0084-drm-meson-overlay-colour-encoding-and-range.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "videos in SD resolution (BT.601) and with full range had wrong colours"
+    },
+    {
+      "step": 63,
+      "file": "0085-drm-meson-hdr-videos-on-an-sdr-screen.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "HDR10 and HLG videos: the display converts them on the way to the screen"
+    },
+    {
+      "step": 64,
+      "file": "0086-meson-vdec-tell-the-profiles.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "HEVC Main10 and VP9 profile 2 can be decoded; without this Android used the CPU"
+    },
+    {
+      "step": 65,
+      "file": "0087-meson-vdec-hevc-packets-without-a-picture.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "HEVC films that repeat their parameter sets did not start"
+    },
+    {
+      "step": 66,
+      "file": "0088-meson-vdec-hevc-vp9-packets-not-yet-in-memory.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "small VP9 and HEVC videos lost a packet now and then, all pictures after it were wrong"
+    },
+    {
+      "step": 67,
+      "file": "0089-meson-vdec-hevc-time-stamps-of-small-packets.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "HEVC pictures of a few bytes got the time stamp of the next one, and one was lost"
+    },
+    {
+      "step": 68,
+      "file": "0090-arm-scpi-answer-during-the-probe.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "crash three seconds after the start, seen once with kexec"
+    },
+    {
+      "step": 69,
+      "file": "0091-meson-vdec-parser-without-an-answer.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "found by review: a parser that does not answer, room in the FIFO"
+    },
+    {
+      "step": 70,
+      "file": "0092-drm-meson-interrupt-and-planes.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "found by review: the display interrupt and a plane update at the same time"
+    },
+    {
+      "step": 71,
+      "file": "0093-mmc-meson-gx-middle-of-the-sampling-range.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "needed for the faster bus of the Wi-Fi chip, see dt/meson-gxm-h96proplus.dts"
+    },
+    {
+      "step": 72,
+      "file": "0094-meson-vdec-h264-keep-the-motion-vectors.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "corrects 0055 of build #114: the decoder wrote into memory that was already freed, whenever an H.264 video changed its resolution"
+    },
+    {
+      "step": 73,
+      "file": "0095-meson-vdec-h264-other-memory-at-the-start.patch",
+      "method": "apply",
+      "build": "#115",
+      "note": "found by review: a picture buffer that comes back with other memory while the decoder is starting"
     }
   ],
   "verification": {
     "steps_1_to_4": "byte-exact: after step 3 the git blob hashes of all 19 files touched later equal the pre-image hashes recorded in the #77 snapshot; after step 4 all 19 post-image hashes match",
     "after_step_8": "byte-exact against the maintainer's local commit 124a496af ('kernel #81 exactly as built'): every file the series has touched by then is identical (blob hashes)",
     "after_step_26": "byte-exact against the source hashes recorded in boot111r.manifest (kernel build #112): all 30 source files listed there, the DTS and the .config; the only listed file not reproduced is meson-vdec.mod.c, a build-generated file",
-    "dtb": "the DTS compiles to sha256 26f81f595d10487f92674e681f9809a763a7aed3d66ba4ff09f6d30205a3ffc9, the DTB written to both reserved records on the maintainer's unit",
+    "dtb": "until build #114 the DTS compiled to sha256 26f81f595d10487f92674e681f9809a763a7aed3d66ba4ff09f6d30205a3ffc9, the DTB in both reserved records of the maintainer's unit; since #115 it is 4acdf708c66f8cc1699da3b0b98187b31c29de6c6343cc6829b667b0c28eac6a, three properties of sd_emmc_a differ",
     "checked_on": "2026-10-10, against the maintainer's build tree mounted read-only",
     "final": "steps 27-33 were written and built on top of step 26 as kernel #114 (2026-12-25), which is installed on the maintainer's unit; build/prepare-kernel.sh gives the same source tree as the one that build was made from"
   },
@@ -239,7 +519,8 @@
     "#98": "#95 + 0037 + 0038",
     "#112": "#98 + 0042 + canonical meson_gx_pm + 0044 + 0046 = this series up to step 26 (image boot111r)",
     "#113": "#112 + AVC experiment knobs (0045 vdec1_hz, 0047 h264_vendor_init, 0048 vdec1_mcrcc_reset) - experimental image boot113r, not a baseline; these knobs were never published as patch files",
-    "#114": "#112 + 0049..0055 (2026-12-25) = the whole series"
+    "#114": "#112 + 0049..0055 (2026-12-25) = this series up to step 33",
+    "#115": "#114 + 0056..0095 and the faster Wi-Fi bus in the DTS (2026-12-26) = the whole series"
   },
   "not_applied": [
     {

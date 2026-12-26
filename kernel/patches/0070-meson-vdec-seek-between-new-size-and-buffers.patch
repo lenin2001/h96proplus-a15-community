@@ -1,0 +1,27 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0070] meson-vdec: a seek between the new size and the new buffers
+
+After V4L2_EVENT_SOURCE_CHANGE the client replaces its CAPTURE buffers. If it seeks before that,
+the stream starts again with the old ones. 0049 catches those that are too small. Too large ones
+were taken without a word: small pictures went into them, and the client read them with the old
+size. The driver has a flag that tells whether the client has answered; now it is looked at.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index 6310a2257..9c1dd5814 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -991,6 +991,13 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 	 * usecase. If so, keep decoding with it.
+ 	 */
+ 	if (sess->streamon_cap &&
++	    /*
++	     * h96 0070: a client that seeks after V4L2_EVENT_SOURCE_CHANGE, but before it has
++	     * new buffers, starts again with the old ones. sess->width and height are those of
++	     * the event already: smaller pictures went into the larger buffers without a word,
++	     * and the client read them with the old size.
++	     */
++	    sess->changed_format &&
+ 	    sess->width == width &&
+ 	    sess->height == height &&
+ 	    dpb_size <= sess->num_dst_bufs &&

@@ -1,0 +1,192 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0059] meson-vdec: hevc: wait for a CAPTURE buffer instead of giving up
+
+When the client had not given a buffer back in time, the HEVC decoder ended the session with an
+error. VP9 waits since 0027. HEVC does the same now: the header of the picture has been parsed by
+then, the firmware waits for an answer, and the next buffer that is queued brings it.
+
+That also covers a queue that fits the stream from the beginning. The session goes on without a
+round through the client then, and a picture that waited was never continued.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc.c b/drivers/staging/media/meson/vdec/codec_hevc.c
+index 0759c42db..08ed3af30 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -287,6 +287,15 @@ struct codec_hevc {
+ 
+ 	/* Whether we detected the bitstream as 10-bit */
+ 	int is_10bit;
++
++	/*
++	 * h96 0059: the firmware has parsed the header of the next picture and waits for
++	 * our answer, but there is no buffer for it yet. The next one that the client
++	 * queues brings the answer, see codec_hevc_capture_available().
++	 */
++	bool frame_pending;
++	/* Where that picture is in the stream */
++	u32 frame_offset;
+ };
+ 
+ static u32 codec_hevc_num_pending_bufs(struct amvdec_session *sess)
+@@ -748,6 +757,7 @@ static void __codec_hevc_flush_output(struct amvdec_session *sess)
+ 	/* h96 0057: both were in the list that has just been freed */
+ 	hevc->cur_frame = NULL;
+ 	hevc->col_frame = NULL;
++	hevc->frame_pending = false;
+ }
+ 
+ /*
+@@ -800,43 +810,48 @@ codec_hevc_get_frame_by_poc(struct codec_hevc *hevc, u32 poc)
+ 	return NULL;
+ }
+ 
+-static struct hevc_frame *
+-codec_hevc_prepare_new_frame(struct amvdec_session *sess)
++/* -EAGAIN: no buffer right now, but the client has some to give back */
++static int codec_hevc_prepare_new_frame(struct amvdec_session *sess)
+ {
+-	struct amvdec_core *core = sess->core;
+-	struct hevc_frame *new_frame = NULL;
++	struct hevc_frame *new_frame;
+ 	struct codec_hevc *hevc = sess->priv;
+-	struct vb2_v4l2_buffer *vbuf;
+ 	union rpm_param *params = &hevc->rpm_param;
+ 
++	hevc->cur_frame = NULL;
++
+ 	new_frame = kzalloc(sizeof(*new_frame), GFP_KERNEL);
+ 	if (!new_frame)
+-		return NULL;
++		return -ENOMEM;
+ 
+ 	/*
+ 	 * h96 0058: not simply the first one of the queue. The client gives a buffer back
+ 	 * as soon as the picture was shown, and later pictures may still be predicted
+ 	 * from it: the new one was written over their reference.
+ 	 */
+-	vbuf = codec_hevc_get_buf(sess, &hevc->common);
+-	if (!vbuf) {
+-		dev_err(sess->core->dev, "No dst buffer available\n");
++	new_frame->vbuf = codec_hevc_get_buf(sess, &hevc->common);
++	if (!new_frame->vbuf) {
+ 		kfree(new_frame);
+-		return NULL;
++		if (!codec_hevc_no_buf_to_come(sess))
++			return -EAGAIN;
++
++		dev_err(sess->core->dev,
++			"h96 hevc: all %u CAPTURE buffers are needed by the decoder\n",
++			sess->num_dst_bufs);
++		return -ENOBUFS;
+ 	}
+ 
+-	new_frame->vbuf = vbuf;
+ 	new_frame->referenced = 1;
+ 	new_frame->show = 1;
+ 	new_frame->poc = hevc->curr_poc;
+ 	new_frame->cur_slice_type = params->p.slice_type;
+ 	new_frame->num_reorder_pic = params->p.sps_num_reorder_pics_0;
+-	new_frame->offset = amvdec_read_dos(core, HEVC_SHIFT_BYTE_COUNT);
++	new_frame->offset = hevc->frame_offset;
+ 
+ 	list_add_tail(&new_frame->list, &hevc->ref_frames_list);
+ 	hevc->frames_num++;
++	hevc->cur_frame = new_frame;
+ 
+-	return new_frame;
++	return 0;
+ }
+ 
+ static void
+@@ -1391,6 +1406,8 @@ static void codec_hevc_process_segment_header(struct amvdec_session *sess)
+ 	} else {
+ 		hevc->slice_segment_addr = 0;
+ 		hevc->slice_addr = 0;
++		hevc->frame_offset = amvdec_read_dos(sess->core,
++						     HEVC_SHIFT_BYTE_COUNT);
+ 	}
+ 
+ 	codec_hevc_update_pocs(sess);
+@@ -1410,15 +1427,27 @@ static int codec_hevc_process_segment(struct amvdec_session *sess)
+ 	struct amvdec_core *core = sess->core;
+ 	union rpm_param *param = &hevc->rpm_param;
+ 	u32 slice_segment_address = param->p.slice_segment_address;
++	int ret;
++
++	hevc->frame_pending = false;
+ 
+ 	/* First slice: new frame */
+ 	if (slice_segment_address == 0) {
+ 		codec_hevc_update_referenced(hevc);
+ 		codec_hevc_show_frames(sess);
+ 
+-		hevc->cur_frame = codec_hevc_prepare_new_frame(sess);
+-		if (!hevc->cur_frame)
+-			return -1;
++		ret = codec_hevc_prepare_new_frame(sess);
++		if (ret == -EAGAIN) {
++			/*
++			 * h96 0059: this used to end the session. Nothing is written to
++			 * the hardware yet and everything above can be done twice, so
++			 * the picture just waits, and the firmware with it.
++			 */
++			hevc->frame_pending = true;
++			return 0;
++		}
++		if (ret)
++			return ret;
+ 
+ 		codec_hevc_update_table(sess, &hevc->common, hevc->is_10bit);
+ 	} else if (!hevc->cur_frame) {
+@@ -1561,6 +1590,25 @@ static void codec_hevc_resume(struct amvdec_session *sess)
+ 		amvdec_abort(sess);
+ }
+ 
++/*
++ * h96 0059: a CAPTURE buffer was queued. Called from vdec_vb2_buf_queue() with sess->lock
++ * held, which also keeps stop_streaming() from freeing sess->priv; the order of the two locks
++ * is the same as for VP9.
++ */
++static void codec_hevc_capture_available(struct amvdec_session *sess,
++					 struct vb2_buffer *vb)
++{
++	struct codec_hevc *hevc = sess->priv;
++
++	if (!hevc)
++		return;
++
++	mutex_lock(&hevc->lock);
++	if (hevc->frame_pending && codec_hevc_process_segment(sess))
++		amvdec_abort(sess);
++	mutex_unlock(&hevc->lock);
++}
++
+ static irqreturn_t codec_hevc_threaded_isr(struct amvdec_session *sess)
+ {
+ 	struct amvdec_core *core = sess->core;
+@@ -1620,4 +1668,5 @@ struct amvdec_codec_ops codec_hevc_ops = {
+ 	.drain = codec_hevc_flush_output,
+ 	.eos_sequence = codec_hevc_eos_sequence,
+ 	.resume = codec_hevc_resume,
++	.capture_available = codec_hevc_capture_available,
+ };
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index 5069e0477..840f10cc5 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -694,9 +694,13 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
+ 	 * Stavim POSLE v4l2_m2m_buf_queue() (vyshe), chtoby tol'ko chto
+ 	 * zakveshennyj bufer byl viden v v4l2_m2m_dst_buf_remove(), i POSLE
+ 	 * blokov program_capture_buf/recycle, chtoby kanvas-pravki uzhe proshli.
++	 *
++	 * h96 0059: STATUS_INIT too. When the queue fits the stream from the beginning,
++	 * amvdec_src_change() resumes without a round through the client, and the status
++	 * never becomes STATUS_RUNNING: a picture that waited was not continued.
+ 	 */
+ 	if (sess->streamon_cap &&
+-	    sess->status == STATUS_RUNNING &&
++	    (sess->status == STATUS_RUNNING || sess->status == STATUS_INIT) &&
+ 	    !sess->stopping &&
+ 	    vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+ 	    codec_ops->capture_available)

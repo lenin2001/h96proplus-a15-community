@@ -1,0 +1,156 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0071] meson-vdec: damaged streams
+
+- HEVC: a slice that is longer than its data ended the session. The vendor's driver goes on with
+  the next one, and so do we. Six damaged test streams play to the end now, with some wrong
+  pictures;
+- H.264: the firmware gives up after a badly damaged picture. It repeated that 60 times per
+  second until the client had closed the decoder, and closing waited a second for it to become
+  quiet. Now its processor is stopped at the first report;
+- HEVC and VP9: a damaged picture can make the hardware stand still without any interrupt, and
+  the client waited for good. A watchdog reports an error after two seconds without progress
+  while packets are waiting that no picture belongs to.
+
+The Android component of this repository starts the decoder again after an error and goes on with
+the next key picture.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_h264.c b/drivers/staging/media/meson/vdec/codec_h264.c
+index d4f799397..2697baa01 100644
+--- a/drivers/staging/media/meson/vdec/codec_h264.c
++++ b/drivers/staging/media/meson/vdec/codec_h264.c
+@@ -511,6 +511,13 @@ static irqreturn_t codec_h264_threaded_isr(struct amvdec_session *sess)
+ 
+ 	return IRQ_HANDLED;
+ abort:
++	/*
++	 * h96 0071: the firmware reported the same error 60 times per second until the client had
++	 * closed the decoder, and closing waited a second for it to become quiet.
++	 */
++	amvdec_write_dos(core, MPSR, 0);
++	amvdec_write_dos(core, CPSR, 0);
++	amvdec_write_dos(core, ASSIST_MBOX1_MASK, 0);
+ 	amvdec_abort(sess);
+ 	return IRQ_HANDLED;
+ }
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc.c b/drivers/staging/media/meson/vdec/codec_hevc.c
+index 45b7f8fde..40b6e174d 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -111,6 +111,7 @@
+ #define HEVC_DECPIC_DATA_ERROR               0xb
+ #define HEVC_SEI_DAT                         0xc
+ #define HEVC_SEI_DAT_DONE                    0xd
++#define HEVC_OVER_DECODE                     0xf
+ 
+ /* RPM misc_flag0 */
+ #define PCM_LOOP_FILTER_DISABLED_FLAG_BIT		0
+@@ -1652,6 +1653,15 @@ static irqreturn_t codec_hevc_threaded_isr(struct amvdec_session *sess)
+ 	 */
+ 	if (READ_ONCE(sess->stopping))
+ 		goto unlock;
++	/*
++	 * h96 0071: a damaged slice was longer than its data. The picture is spoiled, but the
++	 * decoder goes on with the next one, as the vendor's driver lets it.
++	 */
++	if (dec_status == HEVC_OVER_DECODE) {
++		dev_warn_ratelimited(core->dev_dec, "damaged slice\n");
++		amvdec_write_dos(core, HEVC_DEC_STATUS_REG, 0);
++		goto unlock;
++	}
+ 	if (dec_status != HEVC_SLICE_SEGMENT_DONE) {
+ 		dev_err(core->dev_dec, "Unrecognized dec_status: %08X\n",
+ 			dec_status);
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index 9cefdab25..269e99e39 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -763,6 +763,42 @@ static void vdec_drain(struct amvdec_session *sess)
+ 	schedule_delayed_work(&sess->eos_work, msecs_to_jiffies(250));
+ }
+ 
++/*
++ * h96 0071: a badly damaged picture can make the HEVC core stand still, without any interrupt. The
++ * client waited for pictures for good then. H.264 is watched by vdec_recycle_thread().
++ *
++ * It is a stall only if data and a free CAPTURE buffer are there and nothing has happened for two
++ * seconds: without a buffer the decoder waits for the client, which may have paused. What the
++ * parser leaves in the FIFO at the end of a stream is less than 0x200 bytes.
++ */
++#define VDEC_STALL_TICK_MS	500
++#define VDEC_STALL_TICKS	4
++
++static void vdec_stall_work(struct work_struct *work)
++{
++	struct amvdec_session *sess =
++		container_of(to_delayed_work(work), struct amvdec_session,
++			     stall_work);
++	u64 last_irq = READ_ONCE(sess->last_irq_jiffies);
++	u32 level = sess->fmt_out->vdec_ops->vififo_level(sess);
++
++	if (sess->status == STATUS_NEEDS_RESUME || level <= 0x200 ||
++	    !v4l2_m2m_num_dst_bufs_ready(sess->m2m_ctx) ||
++	    last_irq != sess->stall_irq_jiffies) {
++		sess->stall_irq_jiffies = last_irq;
++		sess->stall_ticks = 0;
++	} else if (++sess->stall_ticks >= VDEC_STALL_TICKS) {
++		dev_err(sess->core->dev,
++			"h96: the decoder stands still, %u bytes are waiting\n",
++			level);
++		amvdec_abort(sess);
++		return;
++	}
++
++	schedule_delayed_work(&sess->stall_work,
++			      msecs_to_jiffies(VDEC_STALL_TICK_MS));
++}
++
+ /* h96 0069: everything a session needs to decode. Called with sess->lock held. */
+ static int vdec_session_start(struct amvdec_session *sess)
+ {
+@@ -806,6 +842,12 @@ static int vdec_session_start(struct amvdec_session *sess)
+ 
+ 	sess->status = STATUS_INIT;
+ 	core->cur_sess = sess;
++
++	if (!vdec_codec_needs_recycle(sess)) {
++		sess->stall_ticks = 0;
++		schedule_delayed_work(&sess->stall_work,
++				      msecs_to_jiffies(VDEC_STALL_TICK_MS));
++	}
+ 	return 0;
+ }
+ 
+@@ -925,6 +967,9 @@ static void vdec_session_stop(struct amvdec_session *sess)
+ {
+ 	struct amvdec_core *core = sess->core;
+ 
++	/* it reads registers and takes no lock */
++	cancel_delayed_work_sync(&sess->stall_work);
++
+ 	/*
+ 	 * Ne po vdec_codec_needs_recycle(): ono chitaet TEKUSHCHIJ
+ 	 * fmt_out, a on mog smenit'sya cherez S_FMT - togda potok
+@@ -1544,6 +1589,7 @@ static int vdec_open(struct file *file)
+ 	INIT_WORK(&sess->esparser_queue_work, esparser_queue_all_src);
+ 	INIT_DELAYED_WORK(&sess->drain_work, vdec_drain_work);
+ 	INIT_DELAYED_WORK(&sess->eos_work, vdec_eos_work);
++	INIT_DELAYED_WORK(&sess->stall_work, vdec_stall_work);
+ 	mutex_init(&sess->lock);
+ 	mutex_init(&sess->bufs_recycle_lock);
+ 	spin_lock_init(&sess->ts_spinlock);
+diff --git a/drivers/staging/media/meson/vdec/vdec.h b/drivers/staging/media/meson/vdec/vdec.h
+index 16c0c72ee..1b8c46cc5 100644
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -307,6 +307,10 @@ struct amvdec_session {
+ 	struct delayed_work eos_work;
+ 	unsigned long last_dst_jiffies;
+ 	unsigned long stop_jiffies;
++	/* h96 0071: see vdec_stall_work() */
++	struct delayed_work stall_work;
++	u64 stall_irq_jiffies;
++	unsigned int stall_ticks;
+ 	unsigned int last_sent;
+ 
+ 	/*

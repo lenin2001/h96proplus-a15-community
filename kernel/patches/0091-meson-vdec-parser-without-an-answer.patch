@@ -1,0 +1,85 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0091] media: meson: vdec: when the parser does not answer, and room in the FIFO
+
+Found by reading the code, none of it was seen on the box:
+
+- when the parser does not finish a packet within 200 ms, a part of it may be in the FIFO, and a late
+  interrupt was taken for the answer to the next packet. End the session, the client starts again;
+- the end sequence of a video can fail too, for want of memory for example. Nobody looked at that, and
+  the last pictures never came;
+- the room in the FIFO was compared with the size of the packet as it came from the client. Written are
+  at least 4 KiB, and VP9 pictures get 16 bytes more.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/esparser.c b/drivers/staging/media/meson/vdec/esparser.c
+index 4016cfd08..96079bbc4 100644
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -322,10 +322,19 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 	u32 payload_size = vb2_get_plane_payload(vb, 0);
+ 	dma_addr_t phy = vb2_dma_contig_plane_dma_addr(vb, 0);
+ 	u32 num_dst_bufs = 0;
++	u32 needed = payload_size;
+ 	bool shown = true;
+ 	u32 offset;
+ 	int pad_size;
+ 
++	/*
++	 * h96 0091: the room for what is really written. Every picture of VP9 gets a header, and small
++	 * packets are filled up.
++	 */
++	if (sess->fmt_out->pixfmt == V4L2_PIX_FMT_VP9)
++		needed += 8 * VP9_HEADER_SIZE;
++	needed = max_t(u32, needed, ESPARSER_MIN_PACKET_SIZE);
++
+ 	/*
+ 	 * When max ref frame is held by VP9, this should be -= 3 to prevent a
+ 	 * shortage of CAPTURE buffers on the decoder side.
+@@ -350,13 +359,13 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 		 * those for this stream yet, and a few packets without a picture would be enough to
+ 		 * wait for good.
+ 		 */
+-		if (esparser_vififo_get_free_space(sess) < payload_size ||
++		if (esparser_vififo_get_free_space(sess) < needed ||
+ 		    (sess->stream_width && num_dst_bufs > 3 &&
+ 		     atomic_read(&sess->esparser_queued_bufs) >=
+ 		     num_dst_bufs - 3))
+ 			return -EAGAIN;
+ 
+-	} else if (esparser_vififo_get_free_space(sess) < payload_size) {
++	} else if (esparser_vififo_get_free_space(sess) < needed) {
+ 		return -EAGAIN;
+ 	}
+ 
+@@ -419,7 +428,16 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 			amvdec_remove_last_ts(sess);
+ 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+ 
+-		return 0;
++		if (pad_size < 0)
++			return 0;
++
++		/*
++		 * h96 0091: the parser does not answer. What it has written of this packet stays in
++		 * the FIFO, and an answer that comes late would be taken for that to the next one.
++		 * Only a new start helps, the client learns of it by this.
++		 */
++		amvdec_abort(sess);
++		return -EIO;
+ 	}
+ 
+ 	v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
+@@ -476,7 +494,12 @@ void esparser_queue_all_src(struct work_struct *work)
+ 			const u8 *data = codec_ops->eos_sequence(&len);
+ 			unsigned long flags;
+ 
+-			esparser_queue_eos(sess->core, data, len);
++			/* h96 0091: without it the last pictures would never come */
++			if (esparser_queue_eos(sess->core, data, len) <= 0) {
++				amvdec_abort(sess);
++				mutex_unlock(&sess->lock);
++				return;
++			}
+ 			/*
+ 			 * h96 0031: otschet tishiny dlya terminatora h264 idet
+ 			 * ot momenta, kogda EOS-kartinka REALNO ushla v parser,

@@ -1,0 +1,68 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0060] meson-vdec: hevc: an IDR picture ends the life of all earlier ones
+
+The driver decides by the reference picture set of the current picture which earlier ones are
+still needed. An IDR picture has none; the hardware reports the last one, or zeros. Its order
+count is 0 like that of the IDR picture before it, which was kept for that reason: a stream of
+IDR pictures only stopped as soon as all buffers were used.
+
+The order counts begin again at an IDR or BLA picture, so everything before it goes out first.
+The test for that was "the order count is 0", which a BLA picture need not have, and a picture in
+front of a CRA picture can.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc.c b/drivers/staging/media/meson/vdec/codec_hevc.c
+index 08ed3af30..1ec7315f7 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -444,9 +444,19 @@ static void codec_hevc_update_ldc_flag(struct codec_hevc *hevc)
+ }
+ 
+ /* Tag "old" frames that are no longer referenced */
++/* An IDR or BLA picture: nothing after it refers to anything before it */
++static bool codec_hevc_starts_anew(struct codec_hevc *hevc)
++{
++	u32 type = hevc->rpm_param.p.m_nalUnitType;
++
++	return type >= NAL_UNIT_CODED_SLICE_BLA &&
++	       type <= NAL_UNIT_CODED_SLICE_IDR_N_LP;
++}
++
+ static void codec_hevc_update_referenced(struct codec_hevc *hevc)
+ {
+ 	union rpm_param *param = &hevc->rpm_param;
++	bool anew = codec_hevc_starts_anew(hevc);
+ 	struct hevc_frame *frame;
+ 	int i;
+ 	u32 curr_poc = hevc->curr_poc;
+@@ -458,7 +468,13 @@ static void codec_hevc_update_referenced(struct codec_hevc *hevc)
+ 		if (!frame->referenced)
+ 			continue;
+ 
+-		for (i = 0; i < MAX_REF_ACTIVE; i++) {
++		/*
++		 * h96 0060: an IDR picture has no reference picture set, what is in CUR_RPS
++		 * is old or zero. Its order count is 0, like that of the IDR picture before
++		 * it, which was kept for that reason: a stream of IDR pictures only stopped
++		 * as soon as all buffers were used.
++		 */
++		for (i = 0; i < MAX_REF_ACTIVE && !anew; i++) {
+ 			int delt;
+ 
+ 			if (param->p.CUR_RPS[i] & 0x8000)
+@@ -517,8 +533,13 @@ static void codec_hevc_show_frames(struct amvdec_session *sess)
+ 	struct codec_hevc *hevc = sess->priv;
+ 
+ 	while ((tmp = codec_hevc_get_next_ready_frame(hevc))) {
+-		if (hevc->curr_poc &&
+-		    (hevc->frames_num <= tmp->num_reorder_pic))
++		/*
++		 * h96 0060: the order counts begin again at an IDR or BLA picture, so
++		 * everything before it goes out first. This was "curr_poc is 0", which a
++		 * BLA picture need not have, and a picture in front of a CRA picture can.
++		 */
++		if (!codec_hevc_starts_anew(hevc) &&
++		    hevc->frames_num <= tmp->num_reorder_pic)
+ 			break;
+ 
+ 		dev_dbg(sess->core->dev, "DONE frame poc %u; vbuf %u\n",

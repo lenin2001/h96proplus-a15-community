@@ -1,0 +1,756 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0085] drm/meson: HDR videos on an SDR screen
+
+An HDR picture says how much light there is, up to 10000 nits, and has the wider colours of BT.2020.
+An ordinary screen shows it grey and washed out if it gets it as it is, so Android wants the GPU to
+convert it. This one is too slow for that in 4K, and the memory has no bandwidth to spare.
+
+The display of GXL and GXM can do it on the way to the screen: behind the blender there are a table
+with 33 points, a 3x3 matrix and another table with 289 points. The vendor's driver uses them, and so
+do we, but with other numbers. In the vendor's, light itself is between the tables. The first step of
+the second table is 4 nits wide then, and everything darker than that comes out black. With light to
+the power of 1 / 1.6 the dark parts are right to one step of 8 bits.
+
+The UI goes through these tables too. Its plane has some of its own in front of the blender, they do
+the opposite beforehand, and it comes out as it went in.
+
+The new property TRANSFER_FUNCTION of the video plane (SDR, PQ, HLG) switches it. The curve is that of
+BT.2390 from 1000 nits down to the white of an SDR screen; the metadata of the video is not looked at.
+All the numbers come from tools/hdrtables/gen.py.
+
+---
+diff --git a/drivers/gpu/drm/meson/Makefile b/drivers/gpu/drm/meson/Makefile
+index 43071bdbd..9a858ff10 100644
+--- a/drivers/gpu/drm/meson/Makefile
++++ b/drivers/gpu/drm/meson/Makefile
+@@ -1,7 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ meson-drm-y := meson_drv.o meson_plane.o meson_crtc.o meson_encoder_cvbs.o
+ meson-drm-y += meson_viu.o meson_vpp.o meson_venc.o meson_vclk.o meson_overlay.o
+-meson-drm-y += meson_rdma.o meson_osd_afbcd.o
++meson-drm-y += meson_rdma.o meson_osd_afbcd.o meson_hdr.o
+ meson-drm-y += meson_encoder_hdmi.o meson_encoder_dsi.o
+ 
+ obj-$(CONFIG_DRM_MESON) += meson-drm.o
+diff --git a/drivers/gpu/drm/meson/meson_crtc.c b/drivers/gpu/drm/meson/meson_crtc.c
+index 696ed2a99..b1fceaa44 100644
+--- a/drivers/gpu/drm/meson/meson_crtc.c
++++ b/drivers/gpu/drm/meson/meson_crtc.c
+@@ -19,6 +19,7 @@
+ #include <drm/drm_vblank.h>
+ 
+ #include "meson_crtc.h"
++#include "meson_hdr.h"
+ #include "meson_plane.h"
+ #include "meson_registers.h"
+ #include "meson_venc.h"
+@@ -221,9 +222,13 @@ static void meson_crtc_atomic_flush(struct drm_crtc *crtc,
+ {
+ 	struct meson_crtc *meson_crtc = to_meson_crtc(crtc);
+ 	struct meson_drm *priv = meson_crtc->priv;
++	unsigned long flags;
+ 
++	/* h96 0085: whoever sees this sees everything that the planes have written before */
++	spin_lock_irqsave(&priv->drm->event_lock, flags);
+ 	priv->viu.osd1_commit = true;
+ 	priv->viu.vd1_commit = true;
++	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
+ }
+ 
+ static const struct drm_crtc_helper_funcs meson_crtc_helper_funcs = {
+@@ -310,10 +315,36 @@ static void meson_g12a_crtc_enable_vd1(struct meson_drm *priv)
+ 		       priv->io_base + _REG(VD1_AFBCD0_MISC_CTRL));
+ }
+ 
++/*
++ * h96 0085: is there a new picture for the video plane? The way through the VPP has to change together
++ * with the first picture of an HDR video, so this is decided once for both, and with the lock: a
++ * commit may arrive on another CPU meanwhile. The UI's plane may just be loading its tables as well,
++ * see meson_viu_osd1_reset().
++ */
++static bool meson_crtc_new_video_picture(struct meson_drm *priv)
++{
++	const struct meson_hdr_curve *hdr = NULL;
++	unsigned long flags;
++	bool picture;
++
++	spin_lock_irqsave(&priv->drm->event_lock, flags);
++	picture = priv->viu.vd1_enabled && priv->viu.vd1_commit;
++	if (picture)
++		hdr = priv->viu.vd1_hdr;
++	if ((picture || !priv->viu.vd1_enabled) && hdr != priv->viu.hdr)
++		meson_hdr_set(priv, hdr);
++	spin_unlock_irqrestore(&priv->drm->event_lock, flags);
++
++	return picture;
++}
++
+ void meson_crtc_irq(struct meson_drm *priv)
+ {
+ 	struct meson_crtc *meson_crtc = to_meson_crtc(priv->crtc);
+ 	unsigned long flags;
++	bool video_picture;
++
++	video_picture = meson_crtc_new_video_picture(priv);
+ 
+ 	/* Update the OSD registers */
+ 	if (priv->viu.osd1_enabled && priv->viu.osd1_commit) {
+@@ -389,7 +420,7 @@ void meson_crtc_irq(struct meson_drm *priv)
+ 	}
+ 
+ 	/* Update the VD1 registers */
+-	if (priv->viu.vd1_enabled && priv->viu.vd1_commit) {
++	if (priv->viu.vd1_enabled && video_picture) {
+ 		if (priv->viu.vd1_matrix != priv->viu.vd1_matrix_set) {
+ 			meson_vpp_set_matrix(priv, MESON_VPP_MATRIX_VD1,
+ 					     priv->viu.vd1_matrix);
+diff --git a/drivers/gpu/drm/meson/meson_drv.h b/drivers/gpu/drm/meson/meson_drv.h
+index d03c434ff..21f72fce6 100644
+--- a/drivers/gpu/drm/meson/meson_drv.h
++++ b/drivers/gpu/drm/meson/meson_drv.h
+@@ -31,6 +31,7 @@ enum {
+ 	MESON_ENC_LAST,
+ };
+ 
++struct meson_hdr_curve;
+ struct meson_vpp_matrix;
+ 
+ struct meson_drm_match_data {
+@@ -99,6 +100,9 @@ struct meson_drm {
+ 		bool vd1_skip_lines;
+ 		const struct meson_vpp_matrix *vd1_matrix;	/* the picture needs this one */
+ 		const struct meson_vpp_matrix *vd1_matrix_set;	/* the VPP has this one */
++		const struct meson_hdr_curve *vd1_hdr;		/* the same for HDR, 0085 */
++		const struct meson_hdr_curve *hdr;
++		bool hdr_table;
+ 		unsigned int vd1_planes;
+ 		uint32_t vd1_if0_gen_reg;
+ 		uint32_t vd1_if0_luma_x0;
+diff --git a/drivers/gpu/drm/meson/meson_hdr.c b/drivers/gpu/drm/meson/meson_hdr.c
+new file mode 100644
+index 000000000..48ee8a286
+--- /dev/null
++++ b/drivers/gpu/drm/meson/meson_hdr.c
+@@ -0,0 +1,221 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * h96 0085: HDR videos on a screen that only knows SDR.
++ *
++ * An HDR picture says how much light there is, up to 10000 nits, and has the wider colours of BT.2020.
++ * An ordinary screen shows it grey and washed out if it gets it as it is. GXL and GXM can convert it
++ * while it is being shown, that takes neither the CPU nor any memory bandwidth:
++ *
++ *   Y'CbCr -> matrix -> R'G'B' -> table, 33 points -> 3x3 -> table, 289 points -> matrix -> Y'CbCr
++ *
++ * All of it is behind the blender, so the UI goes through it as well. But the UI's plane has tables of
++ * its own in front of the blender. They do the opposite, and the UI comes out as it went in.
++ *
++ * Between the two tables is light ** (1 / 1.6), 1.0 stands for 1000 nits. With light itself, as in the
++ * vendor's driver, the first step of the second table is 4 nits wide, and what is darker comes out
++ * black. The 3x3 would have to have light itself, it is fitted instead: the colours are wrong by an
++ * amount that cannot be seen, grey is right.
++ *
++ * The curve is the one of BT.2390: the same light as in the video up to 88 nits, from there on a bend
++ * that brings 1000 nits to the white of the screen, 203 nits (BT.2408) with a gamma of 2.4.
++ *
++ * All the numbers come from tools/hdrtables/gen.py in the repository of these patches.
++ */
++
++#include <linux/bitfield.h>
++
++#include "meson_drv.h"
++#include "meson_hdr.h"
++#include "meson_registers.h"
++#include "meson_viu.h"
++#include "meson_vpp.h"
++
++/* SMPTE ST 2084 */
++const struct meson_hdr_curve meson_hdr_pq = {
++	.to_light = {
++		    0,    20,    52,    97,   158,   236,   335,   458,
++		  610,   796,  1021,  1293,  1620,  2012,  2481,  3040,
++		 3705,  4498,  5440,  6560,  7892,  9476, 11360, 13605,
++		16282, 16384, 16384, 16384, 16384, 16384, 16384, 16384,
++		16384,
++	},
++	.ui_to_light = {
++		    0,   102,   204,   293,   371,   440,   502,   644,
++		  790,   926,  1065,  1242,  1408,  1573,  1765,  1948,
++		 2141,  2351,  2551,  2774,  2989,  3215,  3446,  3686,
++		 3963,  4264,  4596,  4997,  5489,  6107,  6993,  8355,
++		16384,
++	},
++	.light_to_ui = {
++		   0,    0,    0,    0,    0,  236,  320,  376,
++		 419,  453,  482,  507,  528,  548,  566,  582,
++		 597,  610,  623,  635,  647,  657,  667,  677,
++		 686,  694,  702,  710,  718,  725,  732,  739,
++		 745,  752,  758,  763,  769,  769,  769,  769,
++		 769,
++	},
++};
++
++/* ARIB STD-B67, for a screen of 1000 nits */
++const struct meson_hdr_curve meson_hdr_hlg = {
++	.to_light = {
++		    0,    40,   112,   207,   318,   445,   584,   736,
++		  900,  1074,  1257,  1451,  1653,  1864,  2083,  2310,
++		 2545,  2802,  3098,  3439,  3831,  4281,  4798,  5390,
++		 6068,  6844,  7732,  8747,  9907, 11233, 12747, 14476,
++		16384,
++	},
++	.ui_to_light = {
++		    0,    83,   166,   249,   332,   414,   497,   629,
++		  770,   912,  1059,  1227,  1394,  1565,  1755,  1944,
++		 2141,  2346,  2552,  2785,  3000,  3230,  3461,  3699,
++		 3965,  4260,  4591,  5002,  5494,  6123,  6979,  8368,
++		16383,
++	},
++	.light_to_ui = {
++		   0,    0,    0,    0,    0,  176,  279,  366,
++		 443,  514,  573,  620,  659,  693,  722,  748,
++		 771,  793,  812,  830,  847,  863,  877,  891,
++		 904,  917,  929,  940,  951,  961,  971,  980,
++		 990,  998, 1007, 1015, 1023, 1023, 1023, 1023,
++		1023,
++	},
++};
++
++/* Light to the signal of the screen; before it are 16 points for what is below black, after it 17 above white */
++static const u16 light_to_sdr[256] = {
++	   0,   49,   78,  103,  124,  144,  163,  180,
++	 197,  213,  229,  244,  258,  273,  286,  300,
++	 313,  326,  339,  351,  363,  375,  387,  399,
++	 410,  422,  433,  444,  455,  465,  476,  487,
++	 497,  507,  518,  528,  538,  548,  557,  567,
++	 577,  586,  596,  605,  615,  624,  633,  642,
++	 651,  660,  669,  678,  687,  696,  704,  713,
++	 722,  730,  738,  746,  754,  762,  769,  776,
++	 783,  790,  797,  803,  809,  815,  821,  827,
++	 832,  838,  843,  848,  853,  858,  863,  867,
++	 872,  876,  880,  884,  888,  892,  896,  900,
++	 903,  907,  910,  913,  917,  920,  923,  926,
++	 928,  931,  934,  937,  939,  942,  944,  946,
++	 949,  951,  953,  955,  957,  959,  961,  963,
++	 965,  967,  968,  970,  972,  973,  975,  976,
++	 978,  979,  981,  982,  983,  984,  986,  987,
++	 988,  989,  990,  991,  992,  993,  994,  995,
++	 996,  997,  998,  999, 1000, 1000, 1001, 1002,
++	1003, 1003, 1004, 1005, 1005, 1006, 1007, 1007,
++	1008, 1008, 1009, 1009, 1010, 1010, 1011, 1011,
++	1012, 1012, 1013, 1013, 1014, 1014, 1014, 1015,
++	1015, 1015, 1016, 1016, 1016, 1017, 1017, 1017,
++	1017, 1018, 1018, 1018, 1018, 1018, 1019, 1019,
++	1019, 1019, 1019, 1020, 1020, 1020, 1020, 1020,
++	1020, 1021, 1021, 1021, 1021, 1021, 1021, 1021,
++	1021, 1021, 1022, 1022, 1022, 1022, 1022, 1022,
++	1022, 1022, 1022, 1022, 1022, 1022, 1022, 1022,
++	1022, 1023, 1023, 1023, 1023, 1023, 1023, 1023,
++	1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023,
++	1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023,
++	1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023,
++	1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023,
++};
++
++/* BT.2020 to BT.709 for light ** (1 / 1.6), 2048 is 1.0; the last number is the shift */
++static const int hdr_primaries[10] = {
++	 3373, -1206,  -119,
++	 -262,  2314,    -4,
++	  -25,  -252,  2325,
++	1
++};
++
++/* And back */
++const int meson_hdr_ui_primaries[10] = {
++	 1298,   683,    67,
++	  147,  1890,    11,
++	   30,   212,  1806,
++	1
++};
++
++static const struct meson_vpp_matrix bt2020_to_rgb = {
++	{ -64, -512, -512 },
++	{ 1196, 0, 1724, 1196, -192, -668, 1196, 2200, 0 },
++	{ 0, 0, 0 }
++};
++
++static const struct meson_vpp_matrix rgb_to_bt709 = {
++	{ 0, 0, 0 },
++	{ 186, 627, 63, -103, -345, 448, 448, -407, -41 },
++	{ 64, 512, 512 }
++};
++
++/* R'G'B' to the Y'CbCr of BT.2020 */
++const int meson_hdr_ui_to_yuv[24] = {
++	0, 0, 0,
++	230, 594, 52,
++	-125, -323, 448,
++	448, -412, -36,
++	0, 0, 0,
++	0, 0, 0,
++	64, 512, 512,
++	0, 0, 0
++};
++
++/*
++ * The second table is the same for all HDR videos. It takes 1734 registers, too many for the vertical
++ * blank, so it is loaded before the first of them, while nothing goes through it.
++ */
++void meson_hdr_prepare(struct meson_drm *priv)
++{
++	unsigned int c, i;
++
++	if (priv->viu.hdr_table)
++		return;
++
++	writel_bits_relaxed(VPP_XVYCC_LUT_LATCH, 0, priv->io_base + _REG(VPP_XVYCC_MISC));
++	writel_relaxed(XVYCC_LUT_OFF, priv->io_base + _REG(XVYCC_LUT_CTL));
++	for (c = 0; c < 3; c++) {
++		for (i = 0; i < 289; i++) {
++			u32 val = i < 16 ? 0 : i < 272 ? light_to_sdr[i - 16] : 1023;
++
++			writel_relaxed(i, priv->io_base + _REG(XVYCC_LUT_R_ADDR_PORT + 2 * c));
++			writel_relaxed(val, priv->io_base + _REG(XVYCC_LUT_R_DATA_PORT + 2 * c));
++		}
++	}
++	priv->viu.hdr_table = true;
++}
++
++/* In the vertical blank, or while the display is being set up. NULL: back to SDR. */
++void meson_hdr_set(struct meson_drm *priv, const struct meson_hdr_curve *hdr)
++{
++	const int *m = hdr_primaries;
++	unsigned int i;
++
++	priv->viu.hdr = hdr;
++
++	if (hdr) {
++		meson_vpp_set_matrix(priv, MESON_VPP_MATRIX_POST, &bt2020_to_rgb);
++
++		/* Three times the same 33 points, two of them in every register */
++		for (i = 0; i < 3 * 33; i += 2) {
++			u32 val = hdr->to_light[i % 33];
++
++			if (i + 1 < 3 * 33)
++				val |= hdr->to_light[(i + 1) % 33] << 16;
++			writel_relaxed(i / 2, priv->io_base + _REG(VIU_EOTF_LUT_ADDR_PORT));
++			writel_relaxed(val, priv->io_base + _REG(VIU_EOTF_LUT_DATA_PORT));
++		}
++		for (i = 0; i < 5; i++)
++			writel_relaxed((m[2 * i] & 0x1fff) << 16 | (m[2 * i + 1] & 0x1fff),
++				       priv->io_base + _REG(VIU_EOTF_COEF00_01 + i));
++		writel_bits_relaxed(VIU_EOTF_ENABLE, VIU_EOTF_ENABLE,
++				    priv->io_base + _REG(VIU_EOTF_CTL));
++
++		writel_relaxed(XVYCC_LUT_ON, priv->io_base + _REG(XVYCC_LUT_CTL));
++		meson_vpp_set_matrix(priv, MESON_VPP_MATRIX_OUT, &rgb_to_bt709);
++	} else {
++		meson_vpp_set_matrix(priv, MESON_VPP_MATRIX_POST, NULL);
++		writel_bits_relaxed(VIU_EOTF_ENABLE, 0, priv->io_base + _REG(VIU_EOTF_CTL));
++		writel_relaxed(XVYCC_LUT_OFF, priv->io_base + _REG(XVYCC_LUT_CTL));
++		meson_vpp_set_matrix(priv, MESON_VPP_MATRIX_OUT, NULL);
++	}
++
++	meson_viu_load_matrix(priv);
++}
+diff --git a/drivers/gpu/drm/meson/meson_hdr.h b/drivers/gpu/drm/meson/meson_hdr.h
+new file mode 100644
+index 000000000..7f062f9d3
+--- /dev/null
++++ b/drivers/gpu/drm/meson/meson_hdr.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* h96 0085: HDR videos on an SDR screen, see meson_hdr.c */
++
++#ifndef __MESON_HDR_H
++#define __MESON_HDR_H
++
++struct meson_drm;
++
++struct meson_hdr_curve {
++	unsigned int to_light[33];	/* the video, behind the blender */
++	unsigned int ui_to_light[33];	/* the UI, before it */
++	unsigned int light_to_ui[41];
++};
++
++extern const struct meson_hdr_curve meson_hdr_pq;
++extern const struct meson_hdr_curve meson_hdr_hlg;
++
++/* For the UI's plane, in the form that meson_viu.c has for its own */
++extern const int meson_hdr_ui_primaries[10];
++extern const int meson_hdr_ui_to_yuv[24];
++
++void meson_hdr_prepare(struct meson_drm *priv);
++void meson_hdr_set(struct meson_drm *priv, const struct meson_hdr_curve *hdr);
++
++#endif /* __MESON_HDR_H */
+diff --git a/drivers/gpu/drm/meson/meson_overlay.c b/drivers/gpu/drm/meson/meson_overlay.c
+index 577bfebb4..4513046df 100644
+--- a/drivers/gpu/drm/meson/meson_overlay.c
++++ b/drivers/gpu/drm/meson/meson_overlay.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include <linux/slab.h>
+ 
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+@@ -19,6 +20,7 @@
+ #include <drm/drm_gem_dma_helper.h>
+ #include <drm/drm_print.h>
+ 
++#include "meson_hdr.h"
+ #include "meson_overlay.h"
+ #include "meson_registers.h"
+ #include "meson_viu.h"
+@@ -162,9 +164,29 @@
+ struct meson_overlay {
+ 	struct drm_plane base;
+ 	struct meson_drm *priv;
++	struct drm_property *transfer_property;
+ };
+ #define to_meson_overlay(x) container_of(x, struct meson_overlay, base)
+ 
++/* h96 0085: COLOR_ENCODING and COLOR_RANGE do not tell HDR from SDR, this does */
++enum meson_overlay_transfer {
++	MESON_TRANSFER_SDR,
++	MESON_TRANSFER_PQ,
++	MESON_TRANSFER_HLG,
++};
++
++static const struct drm_prop_enum_list meson_overlay_transfers[] = {
++	{ MESON_TRANSFER_SDR, "SDR" },
++	{ MESON_TRANSFER_PQ, "PQ" },
++	{ MESON_TRANSFER_HLG, "HLG" },
++};
++
++struct meson_overlay_state {
++	struct drm_plane_state base;
++	enum meson_overlay_transfer transfer;
++};
++#define to_meson_overlay_state(x) container_of(x, struct meson_overlay_state, base)
++
+ #define FRAC_16_16(mult, div)    (((mult) << 16) / (div))
+ 
+ static int meson_overlay_atomic_check(struct drm_plane *plane,
+@@ -522,6 +544,15 @@ static const struct meson_vpp_matrix full_to_limited = {
+ 	FROM_FULL, { 879, 0, 0, 0, 900, 0, 0, 0, 900 }, TO_LIMITED
+ };
+ 
++/* BT.2020 without HDR: only its Y'CbCr, the primaries stay */
++static const struct meson_vpp_matrix bt2020_to_bt709 = {
++	FROM_LIMITED, { 1024, 18, -95, 0, 1028, 52, 0, -12, 1021 }, TO_LIMITED
++};
++
++static const struct meson_vpp_matrix bt2020_full_to_bt709 = {
++	FROM_FULL, { 879, 16, -84, 0, 903, 46, 0, -10, 897 }, TO_LIMITED
++};
++
+ static const struct meson_vpp_matrix *
+ meson_overlay_get_matrix(const struct drm_plane_state *state)
+ {
+@@ -530,10 +561,31 @@ meson_overlay_get_matrix(const struct drm_plane_state *state)
+ 	if (!state->plane->color_encoding_property)
+ 		return NULL;
+ 
+-	if (state->color_encoding == DRM_COLOR_YCBCR_BT601)
++	/* h96 0085: meson_hdr.c does the rest */
++	if (to_meson_overlay_state(state)->transfer != MESON_TRANSFER_SDR)
++		return full ? &full_to_limited : NULL;
++
++	switch (state->color_encoding) {
++	case DRM_COLOR_YCBCR_BT601:
+ 		return full ? &bt601_full_to_bt709 : &bt601_to_bt709;
++	case DRM_COLOR_YCBCR_BT2020:
++		return full ? &bt2020_full_to_bt709 : &bt2020_to_bt709;
++	default:
++		return full ? &full_to_limited : NULL;
++	}
++}
+ 
+-	return full ? &full_to_limited : NULL;
++static const struct meson_hdr_curve *
++meson_overlay_get_curve(const struct drm_plane_state *state)
++{
++	switch (to_meson_overlay_state(state)->transfer) {
++	case MESON_TRANSFER_PQ:
++		return &meson_hdr_pq;
++	case MESON_TRANSFER_HLG:
++		return &meson_hdr_hlg;
++	default:
++		return NULL;
++	}
+ }
+ 
+ static void meson_overlay_atomic_update(struct drm_plane *plane,
+@@ -615,6 +667,9 @@ static void meson_overlay_atomic_update(struct drm_plane *plane,
+ 	}
+ 
+ 	priv->viu.vd1_matrix = meson_overlay_get_matrix(new_state);
++	priv->viu.vd1_hdr = meson_overlay_get_curve(new_state);
++	if (priv->viu.vd1_hdr)
++		meson_hdr_prepare(priv);
+ 
+ 	/* Setup scaler params */
+ 	meson_overlay_setup_scaler_params(priv, plane, interlace_mode);
+@@ -874,13 +929,77 @@ static bool meson_overlay_format_mod_supported(struct drm_plane *plane,
+ 	return false;
+ }
+ 
++static void meson_overlay_destroy_state(struct drm_plane *plane,
++					struct drm_plane_state *state)
++{
++	__drm_atomic_helper_plane_destroy_state(state);
++	kfree(to_meson_overlay_state(state));
++}
++
++static void meson_overlay_reset(struct drm_plane *plane)
++{
++	struct meson_overlay_state *state;
++
++	if (plane->state)
++		meson_overlay_destroy_state(plane, plane->state);
++	plane->state = NULL;
++
++	state = kzalloc(sizeof(*state), GFP_KERNEL);
++	if (state)
++		__drm_atomic_helper_plane_reset(plane, &state->base);
++}
++
++static struct drm_plane_state *
++meson_overlay_duplicate_state(struct drm_plane *plane)
++{
++	struct meson_overlay_state *state;
++
++	if (WARN_ON(!plane->state))
++		return NULL;
++
++	state = kzalloc(sizeof(*state), GFP_KERNEL);
++	if (!state)
++		return NULL;
++
++	__drm_atomic_helper_plane_duplicate_state(plane, &state->base);
++	state->transfer = to_meson_overlay_state(plane->state)->transfer;
++
++	return &state->base;
++}
++
++static int meson_overlay_set_property(struct drm_plane *plane,
++				      struct drm_plane_state *state,
++				      struct drm_property *property, u64 val)
++{
++	if (property != to_meson_overlay(plane)->transfer_property)
++		return -EINVAL;
++
++	to_meson_overlay_state(state)->transfer = val;
++
++	return 0;
++}
++
++static int meson_overlay_get_property(struct drm_plane *plane,
++				      const struct drm_plane_state *state,
++				      struct drm_property *property, u64 *val)
++{
++	if (property != to_meson_overlay(plane)->transfer_property)
++		return -EINVAL;
++
++	*val = to_meson_overlay_state(state)->transfer;
++
++	return 0;
++}
++
+ static const struct drm_plane_funcs meson_overlay_funcs = {
+ 	.update_plane		= drm_atomic_helper_update_plane,
+ 	.disable_plane		= drm_atomic_helper_disable_plane,
+ 	.destroy		= drm_plane_cleanup,
+-	.reset			= drm_atomic_helper_plane_reset,
+-	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
+-	.atomic_destroy_state	= drm_atomic_helper_plane_destroy_state,
++	.reset			= meson_overlay_reset,
++	.atomic_duplicate_state = meson_overlay_duplicate_state,
++	.atomic_destroy_state	= meson_overlay_destroy_state,
++	.atomic_set_property	= meson_overlay_set_property,
++	.atomic_get_property	= meson_overlay_get_property,
+ 	.format_mod_supported   = meson_overlay_format_mod_supported,
+ };
+ 
+@@ -939,12 +1058,26 @@ int meson_overlay_create(struct meson_drm *priv)
+ 	if (!meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A))
+ 		drm_plane_create_color_properties(plane,
+ 						  BIT(DRM_COLOR_YCBCR_BT601) |
+-						  BIT(DRM_COLOR_YCBCR_BT709),
++						  BIT(DRM_COLOR_YCBCR_BT709) |
++						  BIT(DRM_COLOR_YCBCR_BT2020),
+ 						  BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) |
+ 						  BIT(DRM_COLOR_YCBCR_FULL_RANGE),
+ 						  DRM_COLOR_YCBCR_BT709,
+ 						  DRM_COLOR_YCBCR_LIMITED_RANGE);
+ 
++	/* h96 0085: only these have the tables. It is there: HDR videos can be shown. */
++	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXL) ||
++	    meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXM)) {
++		meson_overlay->transfer_property =
++			drm_property_create_enum(priv->drm, 0, "TRANSFER_FUNCTION",
++						 meson_overlay_transfers,
++						 ARRAY_SIZE(meson_overlay_transfers));
++		if (!meson_overlay->transfer_property)
++			return -ENOMEM;
++		drm_object_attach_property(&plane->base, meson_overlay->transfer_property,
++					   MESON_TRANSFER_SDR);
++	}
++
+ 	priv->overlay_plane = plane;
+ 
+ 	DRM_DEBUG_DRIVER("\n");
+diff --git a/drivers/gpu/drm/meson/meson_registers.h b/drivers/gpu/drm/meson/meson_registers.h
+index 5e40106ed..f372ee9cc 100644
+--- a/drivers/gpu/drm/meson/meson_registers.h
++++ b/drivers/gpu/drm/meson/meson_registers.h
+@@ -507,6 +507,8 @@
+ #define VPP_MATRIX_PRE_OFFSET2 0x1d68
+ #define VPP_XVYCC_MISC 0x1dcf
+ #define		VPP_XVYCC_VD1_MATRIX_LATCH	BIT(9)
++#define		VPP_XVYCC_POST_MATRIX_LATCH	BIT(14)
++#define		VPP_XVYCC_LUT_LATCH		GENMASK(20, 18)
+ #define VPP_MATRIX_CLIP 0x1dde
+ #define VPP_DUMMY_DATA1 0x1d69
+ #define VPP_GAINOFF_CTRL0 0x1d6a
+@@ -641,6 +643,19 @@
+ #define VPP_WRAP_OSD3_MATRIX_PRE_OFFSET2 0x3dbc
+ #define VPP_WRAP_OSD3_MATRIX_EN_CTRL 0x3dbd
+ 
++/* h96 0085: behind the blender, GXL and GXM: a table with 33 points and a 3x3 ... */
++#define VIU_EOTF_CTL 0x31d0
++#define		VIU_EOTF_ENABLE			GENMASK(31, 27)
++#define VIU_EOTF_COEF00_01 0x31d1
++#define VIU_EOTF_LUT_ADDR_PORT 0x31d6
++#define VIU_EOTF_LUT_DATA_PORT 0x31d7
++/* ... and a table with 289 */
++#define XVYCC_LUT_R_ADDR_PORT 0x315e
++#define XVYCC_LUT_R_DATA_PORT 0x315f
++#define XVYCC_LUT_CTL 0x3165
++#define		XVYCC_LUT_OFF			0x0f
++#define		XVYCC_LUT_ON			0x7f
++
+ /* osd1 HDR */
+ #define OSD1_HDR2_CTRL 0x38a0
+ #define OSD1_HDR2_CTRL_VDIN0_HDR2_TOP_EN       BIT(13)
+diff --git a/drivers/gpu/drm/meson/meson_viu.c b/drivers/gpu/drm/meson/meson_viu.c
+index 52c21e76b..147d9a571 100644
+--- a/drivers/gpu/drm/meson/meson_viu.c
++++ b/drivers/gpu/drm/meson/meson_viu.c
+@@ -12,6 +12,7 @@
+ #include <drm/drm_fourcc.h>
+ 
+ #include "meson_drv.h"
++#include "meson_hdr.h"
+ #include "meson_viu.h"
+ #include "meson_registers.h"
+ #include "meson_vpp.h"
+@@ -109,7 +110,7 @@ static void meson_viu_set_g12a_osd1_matrix(struct meson_drm *priv,
+ 
+ static void meson_viu_set_osd_matrix(struct meson_drm *priv,
+ 				     enum viu_matrix_sel_e m_select,
+-			      int *m, bool csc_on)
++				     const int *m, bool csc_on)
+ {
+ 	if (m_select == VIU_MATRIX_OSD) {
+ 		/* osd matrix, VIU_MATRIX_0 */
+@@ -178,8 +179,8 @@ static void meson_viu_set_osd_matrix(struct meson_drm *priv,
+ 
+ static void
+ meson_viu_set_osd_lut(struct meson_drm *priv, enum viu_lut_sel_e lut_sel,
+-		      unsigned int *r_map, unsigned int *g_map,
+-		      unsigned int *b_map, bool csc_on)
++		      const unsigned int *r_map, const unsigned int *g_map,
++		      const unsigned int *b_map, bool csc_on)
+ {
+ 	unsigned int addr_port;
+ 	unsigned int data_port;
+@@ -285,8 +286,22 @@ static unsigned int oetf_41_linear_mapping[OSD_OETF_LUT_SIZE] = {
+ 	1023
+ };
+ 
+-static void meson_viu_load_matrix(struct meson_drm *priv)
++void meson_viu_load_matrix(struct meson_drm *priv)
+ {
++	const struct meson_hdr_curve *hdr = priv->viu.hdr;
++
++	/* h96 0085: what comes behind the blender now is made for an HDR video, do the opposite here */
++	if (hdr) {
++		meson_viu_set_osd_lut(priv, VIU_LUT_OSD_EOTF, hdr->ui_to_light,
++				      hdr->ui_to_light, hdr->ui_to_light, true);
++		meson_viu_set_osd_matrix(priv, VIU_MATRIX_OSD_EOTF,
++					 meson_hdr_ui_primaries, true);
++		meson_viu_set_osd_lut(priv, VIU_LUT_OSD_OETF, hdr->light_to_ui,
++				      hdr->light_to_ui, hdr->light_to_ui, true);
++		meson_viu_set_osd_matrix(priv, VIU_MATRIX_OSD, meson_hdr_ui_to_yuv, true);
++		return;
++	}
++
+ 	/* eotf lut bypass */
+ 	meson_viu_set_osd_lut(priv, VIU_LUT_OSD_EOTF,
+ 			      eotf_33_linear_mapping, /* R */
+@@ -422,6 +437,11 @@ void meson_viu_init(struct meson_drm *priv)
+ 	writel_bits_relaxed(VIU_OSD1_OSD_BLK_ENABLE | VIU_OSD1_OSD_ENABLE, 0,
+ 			    priv->io_base + _REG(VIU_OSD2_CTRL_STAT));
+ 
++	/* h96 0085: after a sleep nothing of it is left, the next picture of the video sets it again */
++	priv->viu.hdr_table = false;
++	if (priv->viu.hdr)
++		meson_hdr_set(priv, NULL);
++
+ 	/* On GXL/GXM, Use the 10bit HDR conversion matrix */
+ 	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXM) ||
+ 	    meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXL))
+diff --git a/drivers/gpu/drm/meson/meson_viu.h b/drivers/gpu/drm/meson/meson_viu.h
+index e4a2f24d7..74f5ce7d1 100644
+--- a/drivers/gpu/drm/meson/meson_viu.h
++++ b/drivers/gpu/drm/meson/meson_viu.h
+@@ -62,6 +62,7 @@
+ #define OSD_REPLACE_SHIFT	6
+ #define OSD_PENDING_STAT_CLEAN	BIT(1)
+ 
++void meson_viu_load_matrix(struct meson_drm *priv);
+ void meson_viu_osd1_reset(struct meson_drm *priv);
+ void meson_viu_g12a_enable_osd1_afbc(struct meson_drm *priv);
+ void meson_viu_g12a_disable_osd1_afbc(struct meson_drm *priv);
+diff --git a/drivers/gpu/drm/meson/meson_vpp.c b/drivers/gpu/drm/meson/meson_vpp.c
+index d7d1c54fa..e4fd7027e 100644
+--- a/drivers/gpu/drm/meson/meson_vpp.c
++++ b/drivers/gpu/drm/meson/meson_vpp.c
+@@ -96,7 +96,9 @@ static void meson_vpp_write_vd_scaling_filter_coefs(struct meson_drm *priv,
+ void meson_vpp_set_matrix(struct meson_drm *priv, enum meson_vpp_matrix_sel sel,
+ 			  const struct meson_vpp_matrix *m)
+ {
+-	const u32 enable = VPP_MATRIX_VD1_ENABLE;
++	const u32 enable = sel == MESON_VPP_MATRIX_VD1 ? VPP_MATRIX_VD1_ENABLE :
++			   sel == MESON_VPP_MATRIX_POST ? VPP_MATRIX_POST_ENABLE :
++							  VPP_MATRIX_OUT_ENABLE;
+ 	const s16 *c;
+ 
+ 	if (!m) {
+@@ -105,7 +107,7 @@ void meson_vpp_set_matrix(struct meson_drm *priv, enum meson_vpp_matrix_sel sel,
+ 	}
+ 
+ 	/* Takes effect at once and not one picture later: this runs in the vertical blank */
+-	writel_bits_relaxed(VPP_XVYCC_VD1_MATRIX_LATCH, 0,
++	writel_bits_relaxed(VPP_XVYCC_VD1_MATRIX_LATCH | VPP_XVYCC_POST_MATRIX_LATCH, 0,
+ 			    priv->io_base + _REG(VPP_XVYCC_MISC));
+ 	writel_bits_relaxed(VPP_MATRIX_SELECT, FIELD_PREP(VPP_MATRIX_SELECT, sel),
+ 			    priv->io_base + _REG(VPP_MATRIX_CTRL));
+diff --git a/drivers/gpu/drm/meson/meson_vpp.h b/drivers/gpu/drm/meson/meson_vpp.h
+index 8c5d47367..007fcd2f8 100644
+--- a/drivers/gpu/drm/meson/meson_vpp.h
++++ b/drivers/gpu/drm/meson/meson_vpp.h
+@@ -23,7 +23,9 @@ struct meson_vpp_matrix {
+ 
+ /* Which one of the matrices behind VPP_MATRIX_*, up to GXM */
+ enum meson_vpp_matrix_sel {
++	MESON_VPP_MATRIX_POST = 0,	/* behind the blender, h96 0085 */
+ 	MESON_VPP_MATRIX_VD1 = 1,	/* the video plane, before the blender */
++	MESON_VPP_MATRIX_OUT = 3,	/* the last one, h96 0085 */
+ };
+ 
+ /* Mux VIU/VPP to ENCI */

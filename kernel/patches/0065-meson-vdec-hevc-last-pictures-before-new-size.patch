@@ -1,0 +1,24 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0065] meson-vdec: hevc: the last pictures before a new size
+
+The driver told the client of a new size at once. The client stops the CAPTURE queue then, as it
+should, and the pictures that were still waiting for their turn in the old size were lost, up to
+one for every reordered picture. They are given out first now.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc.c b/drivers/staging/media/meson/vdec/codec_hevc.c
+index 569686a05..45b7f8fde 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -1662,6 +1662,11 @@ static irqreturn_t codec_hevc_threaded_isr(struct amvdec_session *sess)
+ 	sess->keyframe_found = 1;
+ 	codec_hevc_fetch_rpm(sess);
+ 	if (codec_hevc_process_rpm(hevc)) {
++		/*
++		 * h96 0065: the pictures that still wait for their turn, before the client
++		 * hears of the new size: it stops the queue then, and they were lost.
++		 */
++		__codec_hevc_flush_output(sess);
+ 		amvdec_src_change(sess, hevc->dst_width, hevc->dst_height, 16,
+ 				  hevc->is_10bit ? 10 : 8);
+ 		goto unlock;

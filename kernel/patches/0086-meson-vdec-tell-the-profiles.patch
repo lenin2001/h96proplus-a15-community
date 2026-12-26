@@ -1,0 +1,48 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0086] media: meson: vdec: tell that 10 bits can be decoded
+
+HEVC Main10 and VP9 profile 2 are decoded since 0082 without buffers of 40 MB in one piece, and the
+client gets pictures with 8 bits. A client can only know that by asking for the controls with the
+profiles, and there were none. Android then has to assume 8 bits and decodes films with 10 bits on the
+CPU, which is far too slow for that.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index 86df813c7..e3d3a7059 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -1698,7 +1698,7 @@ static int vdec_init_ctrls(struct amvdec_session *sess)
+ 	struct v4l2_ctrl_handler *ctrl_handler = &sess->ctrl_handler;
+ 	int ret;
+ 
+-	ret = v4l2_ctrl_handler_init(ctrl_handler, 1);
++	ret = v4l2_ctrl_handler_init(ctrl_handler, 3);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1707,6 +1707,25 @@ static int vdec_init_ctrls(struct amvdec_session *sess)
+ 				  V4L2_CID_MIN_BUFFERS_FOR_CAPTURE, 1, 32, 1,
+ 				  1);
+ 
++	/*
++	 * h96 0086: a client asks for these to learn what it may send. Without an answer it has to
++	 * assume 8 bits only, and Android decoded films with 10 bits on the CPU, far too slowly.
++	 */
++	if (sess->core->platform->revision >= VDEC_REVISION_GXL) {
++		v4l2_ctrl_new_std_menu(ctrl_handler, NULL,
++				       V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
++				       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10,
++				       ~(BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN) |
++					 BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10)),
++				       V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
++		v4l2_ctrl_new_std_menu(ctrl_handler, NULL,
++				       V4L2_CID_MPEG_VIDEO_VP9_PROFILE,
++				       V4L2_MPEG_VIDEO_VP9_PROFILE_2,
++				       ~(BIT(V4L2_MPEG_VIDEO_VP9_PROFILE_0) |
++					 BIT(V4L2_MPEG_VIDEO_VP9_PROFILE_2)),
++				       V4L2_MPEG_VIDEO_VP9_PROFILE_0);
++	}
++
+ 	ret = ctrl_handler->error;
+ 	if (ret) {
+ 		v4l2_ctrl_handler_free(ctrl_handler);

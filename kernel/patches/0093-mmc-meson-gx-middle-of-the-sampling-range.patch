@@ -1,0 +1,144 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0093] mmc: meson-gx: sample in the middle of the good range
+
+The tuning took the first sampling point that worked once. That is the one at the edge of the range.
+With the SDIO Wi-Fi chip of this board at 100 MHz, points 1 to 9 of 0 to 9 are good: the driver took 1,
+and after a few transfers the chip did not answer any more. In the middle of the range it works.
+
+Try every point 40 times and take the middle of the longest row of good ones. If none is bad, the data
+change between two points, and it is not known where. Then delay the data lines by half a point, that
+are two steps, and look again. A map of this board at 143 MHz (failures of 100 tries for the points 0
+to 6):
+
+  delay  0:   0   0   0 100   0   0   0        delay  5:   0   0   0   0   0  72   0
+  delay  1:   0   0   0   0  53   0   0        delay  9:   0   0   0   0   0   0  89
+  delay  2:   0   0   0   0 100   0   0        delay 13: 100   0   0   0   0   0   0
+
+For the eMMC of this board at 200 MHz, where 4, 0, 1 and 2 of 0 to 4 are good, the result is 0 as
+before. It takes about 15 ms.
+
+---
+diff --git a/drivers/mmc/host/meson-gx-mmc.c b/drivers/mmc/host/meson-gx-mmc.c
+index 694bb443d..170a73eaa 100644
+--- a/drivers/mmc/host/meson-gx-mmc.c
++++ b/drivers/mmc/host/meson-gx-mmc.c
+@@ -54,6 +54,7 @@
+ #define   CLK_IRQ_SDIO_SLEEP(h)		(h->data->irq_sdio_sleep)
+ 
+ #define SD_EMMC_DELAY 0x4
++#define   SD_EMMC_DELAY_HALF 0x22222222	/* about 0.5 ns for each of the eight data lines */
+ #define SD_EMMC_ADJUST 0x8
+ #define   ADJUST_ADJ_DELAY_MASK GENMASK(21, 16)
+ #define   ADJUST_DS_EN BIT(15)
+@@ -523,40 +524,86 @@ static void meson_mmc_reset_resampling(struct meson_host *host)
+ 	writel(val, host->regs + host->data->adjust);
+ }
+ 
++static void meson_mmc_set_resampling(struct meson_host *host, unsigned int dly)
++{
++	u32 val = readl(host->regs + host->data->adjust);
++
++	val &= ~ADJUST_ADJ_DELAY_MASK;
++	val |= ADJUST_ADJ_EN | FIELD_PREP(ADJUST_ADJ_DELAY_MASK, dly);
++	writel(val, host->regs + host->data->adjust);
++}
++
++#define MESON_MMC_TUNING_TRIES	40
++
++static u64 meson_mmc_bad_points(struct mmc_host *mmc, u32 opcode, unsigned int points)
++{
++	struct meson_host *host = mmc_priv(mmc);
++	unsigned int i, k;
++	u64 bad = 0;
++
++	for (i = 0; i < points; i++) {
++		meson_mmc_set_resampling(host, i);
++		for (k = 0; k < MESON_MMC_TUNING_TRIES; k++) {
++			if (mmc_send_tuning(mmc, opcode, NULL)) {
++				bad |= BIT_ULL(i);
++				break;
++			}
++		}
++	}
++
++	return bad;
++}
++
++/*
++ * h96 0093: try every sampling point, and take the middle of the longest row of good ones. The first
++ * good one is next to a bad one: with an SDIO card at 100 MHz it passed the test, and the transfers
++ * after it failed. The points are a circle, one turn is one cycle of the card's clock.
++ *
++ * Somewhere on it the data change, and that is the place to stay away from. If it lies between two
++ * points, all of them are good, and nothing says where it is. Then delay the data lines by half a point
++ * and look again.
++ */
+ static int meson_mmc_resampling_tuning(struct mmc_host *mmc, u32 opcode)
+ {
+ 	struct meson_host *host = mmc_priv(mmc);
+-	unsigned int val, dly, max_dly, i;
+-	int ret;
++	unsigned int points, i, row = 0, best = 0, end = 0;
++	u64 bad, shifted;
+ 
+ 	/* Resampling is done using the source clock */
+-	max_dly = DIV_ROUND_UP(clk_get_rate(host->mux_clk),
+-			       clk_get_rate(host->mmc_clk));
+-
+-	val = readl(host->regs + host->data->adjust);
+-	val |= ADJUST_ADJ_EN;
+-	writel(val, host->regs + host->data->adjust);
++	points = DIV_ROUND_UP(clk_get_rate(host->mux_clk),
++			      clk_get_rate(host->mmc_clk));
++	points = min_t(unsigned int, points, FIELD_MAX(ADJUST_ADJ_DELAY_MASK) + 1);
++
++	bad = meson_mmc_bad_points(mmc, opcode, points);
++	if (!bad && host->data->adjust == SD_EMMC_ADJUST && !readl(host->regs + SD_EMMC_DELAY)) {
++		writel(SD_EMMC_DELAY_HALF, host->regs + SD_EMMC_DELAY);
++		shifted = meson_mmc_bad_points(mmc, opcode, points);
++		writel(0, host->regs + SD_EMMC_DELAY);
++
++		/* If none works that way, it says nothing about where the data change */
++		if (shifted != GENMASK_ULL(points - 1, 0))
++			bad = shifted;
++	}
+ 
+-	if (mmc_doing_retune(mmc))
+-		dly = FIELD_GET(ADJUST_ADJ_DELAY_MASK, val) + 1;
+-	else
+-		dly = 0;
+-
+-	for (i = 0; i < max_dly; i++) {
+-		val &= ~ADJUST_ADJ_DELAY_MASK;
+-		val |= FIELD_PREP(ADJUST_ADJ_DELAY_MASK, (dly + i) % max_dly);
+-		writel(val, host->regs + host->data->adjust);
+-
+-		ret = mmc_send_tuning(mmc, opcode, NULL);
+-		if (!ret) {
+-			dev_dbg(mmc_dev(mmc), "resampling delay: %u\n",
+-				(dly + i) % max_dly);
+-			return 0;
++	/* Twice around, a row may go over the end */
++	for (i = 0; i < 2 * points; i++) {
++		row = bad & BIT_ULL(i % points) ? 0 : min(row + 1, points);
++		if (row > best) {
++			best = row;
++			end = i;
+ 		}
+ 	}
+ 
+-	meson_mmc_reset_resampling(host);
+-	return -EIO;
++	if (!best) {
++		meson_mmc_reset_resampling(host);
++		return -EIO;
++	}
++
++	i = (end - best / 2) % points;
++	meson_mmc_set_resampling(host, i);
++	dev_dbg(mmc_dev(mmc), "sampling points: %u, bad: %#llx, taken: %u\n", points, bad, i);
++
++	return 0;
+ }
+ 
+ static int meson_mmc_prepare_ios_clock(struct meson_host *host,

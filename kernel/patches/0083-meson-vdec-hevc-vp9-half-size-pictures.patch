@@ -1,0 +1,406 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0083] meson-vdec: hevc, vp9: pictures at half their size for the client
+
+On a 1080p screen a 4K picture is shown at half its size. The decoder wrote all of it, 12 MB, and the
+display read every other line of it (0081): 1.2 GB/s together at 60 pictures per second.
+
+With compressed references (0082) nobody needs the large NV12 picture, and the core can make it
+smaller while it writes it: the mean of two neighbours, then of two lines. Measured against ffmpeg,
+480 pictures of eight streams are exactly that. It is 3 MB per picture then, for the decoder, for the
+display and for every buffer.
+
+As the V4L2 decoder interface describes it: the client asks with VIDIOC_S_FMT on CAPTURE for half
+the width and height, after V4L2_EVENT_SOURCE_CHANGE. VIDIOC_G_SELECTION is new, it tells the size of
+the stream (CROP) and of the picture in the buffer (COMPOSE); if they differ, the driver scales.
+Every other size is corrected to that of the stream, S_FMT used to take anything.
+
+After a new V4L2_EVENT_SOURCE_CHANGE the format is the full size again. Sizes that cannot be halved
+without a rest, or whose rows would get another length than the driver says, stay as they are. GXL and
+GXM only, others are not tested.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc.c b/drivers/staging/media/meson/vdec/codec_hevc.c
+index 3cbc9da62..cf8551434 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -936,11 +936,8 @@ codec_hevc_set_sao(struct amvdec_session *sess, struct hevc_frame *frame)
+ 		buf_y_paddr =
+ 		       vb2_dma_contig_plane_dma_addr(vb, 0);
+ 
+-	if (hevc->common.fbc) {
+-		val = amvdec_read_dos(core, HEVC_SAO_CTRL5) & ~0xff0000;
+-		amvdec_write_dos(core, HEVC_SAO_CTRL5, val);
++	if (hevc->common.fbc)
+ 		amvdec_write_dos(core, HEVC_CM_BODY_START_ADDR, buf_y_paddr);
+-	}
+ 
+ 	if (sess->pixfmt_cap == V4L2_PIX_FMT_NV12M) {
+ 		buf_y_paddr =
+@@ -1016,11 +1013,7 @@ codec_hevc_set_sao(struct amvdec_session *sess, struct hevc_frame *frame)
+ 
+ 	amvdec_write_dos(core, HEVC_SAO_CTRL1, val);
+ 
+-	if (!hevc->common.fbc) {
+-		/* no downscale for NV12 */
+-		val = amvdec_read_dos(core, HEVC_SAO_CTRL5) & ~0xff0000;
+-		amvdec_write_dos(core, HEVC_SAO_CTRL5, val);
+-	}
++	codec_hevc_set_output_scale(sess);
+ 
+ 	val = amvdec_read_dos(core, HEVCD_IPP_AXIIF_CONFIG) & ~0x30;
+ 	val |= 0xf;
+@@ -1781,4 +1774,5 @@ struct amvdec_codec_ops codec_hevc_ops = {
+ 	.resume = codec_hevc_resume,
+ 	.capture_available = codec_hevc_capture_available,
+ 	.waits_for_capture = codec_hevc_waits_for_capture,
++	.can_halve = codec_hevc_can_halve,
+ };
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc_common.c b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+index 51b07b583..c4083b5bc 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+@@ -3,6 +3,7 @@
+  * Copyright (C) 2018 Maxime Jourdan <mjourdan@baylibre.com>
+  */
+ 
++#include <linux/bitfield.h>
+ #include <media/v4l2-mem2mem.h>
+ #include <media/videobuf2-dma-contig.h>
+ 
+@@ -40,6 +41,34 @@ bool codec_hevc_want_fbc(struct amvdec_session *sess, u32 width, u32 height,
+ }
+ EXPORT_SYMBOL_GPL(codec_hevc_want_fbc);
+ 
++bool codec_hevc_can_halve(struct amvdec_session *sess)
++{
++	const u32 revision = sess->core->platform->revision;
++
++	/* the pictures for the client must not be references; other chips are not tested */
++	return revision >= VDEC_REVISION_GXL && revision < VDEC_REVISION_G12A &&
++	       amvdec_half_fits(sess->stream_width, sess->stream_height) &&
++	       codec_hevc_want_fbc(sess, sess->stream_width,
++				   sess->stream_height, sess->bitdepth == 10);
++}
++EXPORT_SYMBOL_GPL(codec_hevc_can_halve);
++
++/* The size of the uncompressed pictures: 23:22 and 21:20 vertical, 19:18 and 17:16 horizontal */
++#define HEVC_SAO_CTRL5_SCALE		GENMASK(23, 16)
++#define HEVC_SAO_CTRL5_SCALE_HALF	0x33
++
++void codec_hevc_set_output_scale(struct amvdec_session *sess)
++{
++	struct amvdec_core *core = sess->core;
++	u32 val = amvdec_read_dos(core, HEVC_SAO_CTRL5) & ~HEVC_SAO_CTRL5_SCALE;
++
++	if (sess->half)
++		val |= FIELD_PREP(HEVC_SAO_CTRL5_SCALE,
++				  HEVC_SAO_CTRL5_SCALE_HALF);
++	amvdec_write_dos(core, HEVC_SAO_CTRL5, val);
++}
++EXPORT_SYMBOL_GPL(codec_hevc_set_output_scale);
++
+ /* Configure decode head read mode */
+ void codec_hevc_setup_decode_head(struct amvdec_session *sess,
+ 				  struct codec_hevc_common *comm, int is_10bit)
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc_common.h b/drivers/staging/media/meson/vdec/codec_hevc_common.h
+index 17f5274b8..83f9ee652 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.h
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.h
+@@ -28,8 +28,8 @@ codec_hevc_chroma_paddr(struct amvdec_session *sess, struct vb2_buffer *vb)
+ 
+ 	if (buf_uv == buf_y)
+ 		buf_uv = buf_y +
+-			 (dma_addr_t)ALIGN(sess->width, 64) *
+-			 ALIGN(sess->height, 32);
++			 (dma_addr_t)ALIGN(amvdec_cap_width(sess), 64) *
++			 ALIGN(amvdec_cap_height(sess), 32);
+ 
+ 	return buf_uv;
+ }
+@@ -105,6 +105,10 @@ static inline int codec_hevc_use_mmu(u32 revision,
+ bool codec_hevc_want_fbc(struct amvdec_session *sess, u32 width, u32 height,
+ 			 int is_10bit);
+ 
++/* h96 0083: can the pictures go to the client at half their size? See vdec_half_wanted(). */
++bool codec_hevc_can_halve(struct amvdec_session *sess);
++void codec_hevc_set_output_scale(struct amvdec_session *sess);
++
+ /* Configure decode head read mode */
+ void codec_hevc_setup_decode_head(struct amvdec_session *sess,
+ 				  struct codec_hevc_common *comm, int is_10bit);
+diff --git a/drivers/staging/media/meson/vdec/codec_vp9.c b/drivers/staging/media/meson/vdec/codec_vp9.c
+index 2cce60e5c..138c25503 100644
+--- a/drivers/staging/media/meson/vdec/codec_vp9.c
++++ b/drivers/staging/media/meson/vdec/codec_vp9.c
+@@ -1091,9 +1091,7 @@ static void codec_vp9_set_sao(struct amvdec_session *sess,
+ 	amvdec_write_dos(core, HEVC_SAO_CTRL1, val);
+ 	pr_debug("HEVC_SAO_CTRL1: %08X\n", val);
+ 
+-	/* no downscale for NV12 */
+-	val = amvdec_read_dos(core, HEVC_SAO_CTRL5) & ~0xff0000;
+-	amvdec_write_dos(core, HEVC_SAO_CTRL5, val);
++	codec_hevc_set_output_scale(sess);
+ 
+ 	val = amvdec_read_dos(core, HEVCD_IPP_AXIIF_CONFIG) & ~0x30;
+ 	val |= 0xf;
+@@ -2738,4 +2736,5 @@ struct amvdec_codec_ops codec_vp9_ops = {
+ 	/* h96 0027 */
+ 	.capture_available = codec_vp9_capture_available,
+ 	.waits_for_capture = codec_vp9_waits_for_capture,
++	.can_halve = codec_hevc_can_halve,
+ };
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index 16e8fc1a6..86df813c7 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -40,14 +40,6 @@ struct dummy_buf {
+ 	struct list_head list;
+ };
+ 
+-/*
+- * h96 0052: the smallest size a format may have. It was 256x144, applied silently to the
+- * stream's own size too: 144x256 was announced as 256x256 (a third of the picture green and
+- * the proportions wrong), 176x144 as 256x144. And a VP9 stream of exactly 256x144 matched
+- * the client's provisional buffers, so it never got the SOURCE_CHANGE event it waits for.
+- */
+-#define VDEC_MIN_SIZE	16
+-
+ /* 16 MiB for parsed bitstream swap exchange */
+ #define SIZE_VIFIFO SZ_16M
+ 
+@@ -66,7 +58,7 @@ static u32 get_output_size(u32 width, u32 height)
+ 
+ u32 amvdec_get_output_size(struct amvdec_session *sess)
+ {
+-	return get_output_size(sess->width, sess->height);
++	return get_output_size(amvdec_cap_width(sess), amvdec_cap_height(sess));
+ }
+ EXPORT_SYMBOL_GPL(amvdec_get_output_size);
+ 
+@@ -1242,6 +1234,32 @@ vdec_supports_pixfmt_cap(const struct amvdec_format *fmt_out, u32 pixfmt_cap)
+ 	return 0;
+ }
+ 
++/*
++ * h96 0083: does the client want the pictures at half their size?
++ *
++ * A 4K picture for a 1080p screen: the decoder writes it at its full size into the memory, and the
++ * display reads it only to make it smaller. Both together are 1.2 to 1.7 GB/s at 60 pictures per
++ * second, of the 4.6 that this memory gives. With compressed references the hardware can make the
++ * pictures for the client smaller itself while it writes them, four pixels become one. That leaves
++ * 0.4 GB/s, and a quarter of the memory for the buffers.
++ *
++ * As the V4L2 decoder interface has it: the client asks with VIDIOC_S_FMT on CAPTURE, after
++ * V4L2_EVENT_SOURCE_CHANGE. VIDIOC_G_SELECTION tells whether it got it.
++ */
++static bool vdec_half_wanted(struct amvdec_session *sess,
++			     const struct v4l2_format *f)
++{
++	const struct v4l2_pix_format_mplane *pixmp = &f->fmt.pix_mp;
++	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
++
++	return f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
++	       pixmp->pixelformat == V4L2_PIX_FMT_NV12M &&
++	       sess->stream_width &&
++	       pixmp->width == amvdec_half(sess->stream_width) &&
++	       pixmp->height == amvdec_half(sess->stream_height) &&
++	       codec_ops->can_halve && codec_ops->can_halve(sess);
++}
++
+ static const struct amvdec_format *
+ vdec_try_fmt_common(struct amvdec_session *sess, u32 size,
+ 		    struct v4l2_format *f)
+@@ -1265,6 +1283,11 @@ vdec_try_fmt_common(struct amvdec_session *sess, u32 size,
+ 		break;
+ 	case V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE:
+ 		fmt_out = sess->fmt_out;
++		/* h96 0083: when the stream is known there are its size and half of it, no other */
++		if (sess->stream_width && !vdec_half_wanted(sess, f)) {
++			pixmp->width = sess->stream_width;
++			pixmp->height = sess->stream_height;
++		}
+ 		break;
+ 	default:
+ 		return NULL;
+@@ -1332,8 +1355,8 @@ static int vdec_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
+ 		pixmp->pixelformat = sess->fmt_out->pixfmt;
+ 
+ 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+-		pixmp->width = sess->width;
+-		pixmp->height = sess->height;
++		pixmp->width = amvdec_cap_width(sess);
++		pixmp->height = amvdec_cap_height(sess);
+ 		pixmp->colorspace = sess->colorspace;
+ 		pixmp->ycbcr_enc = sess->ycbcr_enc;
+ 		pixmp->quantization = sess->quantization;
+@@ -1363,6 +1386,17 @@ static int __vdec_s_fmt(struct amvdec_session *sess, struct v4l2_format *f)
+ 	if (!fmt_out)
+ 		return -EINVAL;
+ 
++	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
++		sess->stream_width = 0;	/* another stream */
++
++	sess->half = vdec_half_wanted(sess, f);
++	if (sess->half) {
++		sess->pixfmt_cap = pixmp->pixelformat;
++		sess->width = sess->stream_width;
++		sess->height = sess->stream_height;
++		return 0;
++	}
++
+ 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+ 		pixfmt_out = pixmp->pixelformat;
+ 		pixfmt_cap = sess->pixfmt_cap;
+@@ -1565,6 +1599,35 @@ static int vdec_g_pixelaspect(struct file *file, void *fh, int type,
+ 	return 0;
+ }
+ 
++/* h96 0083: where the picture is in a CAPTURE buffer. Only its size can be chosen, with S_FMT. */
++static int vdec_g_selection(struct file *file, void *fh,
++			    struct v4l2_selection *s)
++{
++	struct amvdec_session *sess = file_to_amvdec_session(file);
++
++	if (s->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
++		return -EINVAL;
++
++	s->r.left = 0;
++	s->r.top = 0;
++	switch (s->target) {
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++		s->r.width = sess->width;
++		s->r.height = sess->height;
++		return 0;
++	case V4L2_SEL_TGT_COMPOSE:
++	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
++	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
++		s->r.width = amvdec_cap_width(sess);
++		s->r.height = amvdec_cap_height(sess);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
+ 	.vidioc_querycap = vdec_querycap,
+ 	.vidioc_enum_fmt_vid_cap = vdec_enum_fmt,
+@@ -1590,6 +1653,7 @@ static const struct v4l2_ioctl_ops vdec_ioctl_ops = {
+ 	.vidioc_try_decoder_cmd = v4l2_m2m_ioctl_try_decoder_cmd,
+ 	.vidioc_decoder_cmd = vdec_decoder_cmd,
+ 	.vidioc_g_pixelaspect = vdec_g_pixelaspect,
++	.vidioc_g_selection = vdec_g_selection,
+ };
+ 
+ static int m2m_queue_init(void *priv, struct vb2_queue *src_vq,
+diff --git a/drivers/staging/media/meson/vdec/vdec.h b/drivers/staging/media/meson/vdec/vdec.h
+index dc5b81103..54b3aa96c 100644
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -180,6 +180,8 @@ struct amvdec_codec_ops {
+ 	void (*capture_available)(struct amvdec_session *sess,
+ 				  struct vb2_buffer *vb);
+ 	bool (*waits_for_capture)(struct amvdec_session *sess);
++	/* h96 0083: could the pictures of this stream go to the client at half their size? */
++	bool (*can_halve)(struct amvdec_session *sess);
+ 	const u8 * (*eos_sequence)(u32 *len);
+ 	irqreturn_t (*isr)(struct amvdec_session *sess);
+ 	irqreturn_t (*threaded_isr)(struct amvdec_session *sess);
+@@ -251,6 +253,7 @@ enum amvdec_status {
+  *		 or empty buffer
+  * @keyframe_found: flag set once a keyframe has been parsed
+  * @num_dst_bufs: number of destination buffers
++ * @half: the CAPTURE buffers get the pictures at half of @width and @height
+  * @stream_width: width of the pictures the hardware is going to write
+  * @stream_height: height of the pictures the hardware is going to write
+  * @changed_format: the format changed
+@@ -287,6 +290,7 @@ struct amvdec_session {
+ 
+ 	u32 width;
+ 	u32 height;
++	bool half;
+ 	u32 colorspace;
+ 	u32 bitdepth;
+ 	u8 ycbcr_enc;
+@@ -396,6 +400,44 @@ static inline struct amvdec_session *file_to_amvdec_session(struct file *filp)
+ }
+ 
+ u32 amvdec_get_output_size(struct amvdec_session *sess);
++
++/*
++ * h96 0052: the smallest size a format may have. It was 256x144, applied silently to the
++ * stream's own size too: 144x256 was announced as 256x256 (a third of the picture green and
++ * the proportions wrong), 176x144 as 256x144. And a VP9 stream of exactly 256x144 matched
++ * the client's provisional buffers, so it never got the SOURCE_CHANGE event it waits for.
++ */
++#define VDEC_MIN_SIZE	16
++
++/* h96 0083: half of a width or a height. It has to be even, there is a chroma sample for two. */
++static inline u32 amvdec_half(u32 size)
++{
++	return (size / 2) & ~1U;
++}
++
++/*
++ * h96 0083: the hardware writes half of the rows and lines it would have written otherwise. That must
++ * be exactly what the driver says about the buffer: nothing left over, and rows of ALIGN(width, 32).
++ */
++static inline bool amvdec_half_fits(u32 width, u32 height)
++{
++	u32 row = ALIGN(amvdec_half(width), 32);
++
++	return IS_ALIGNED(width, 4) && IS_ALIGNED(height, 4) &&
++	       width >= 2 * VDEC_MIN_SIZE && height >= 2 * VDEC_MIN_SIZE &&
++	       ALIGN(width, 32) == 2 * row && ALIGN(width, 64) == 2 * row;
++}
++
++/* h96 0083: the size of the pictures in the CAPTURE buffers */
++static inline u32 amvdec_cap_width(const struct amvdec_session *sess)
++{
++	return sess->half ? amvdec_half(sess->width) : sess->width;
++}
++
++static inline u32 amvdec_cap_height(const struct amvdec_session *sess)
++{
++	return sess->half ? amvdec_half(sess->height) : sess->height;
++}
+ int vdec_session_restart(struct amvdec_session *sess);
+ 
+ #endif
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index ba7f60dc8..2b71d8301 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -247,8 +247,9 @@ static int set_canvas_nv12m(struct amvdec_session *sess,
+ bool amvdec_capture_buf_fits(struct amvdec_session *sess,
+ 			     struct vb2_buffer *vb)
+ {
+-	unsigned long luma = (unsigned long)ALIGN(sess->width, 32) *
+-			     ALIGN(sess->height, 32);
++	u32 width = amvdec_cap_width(sess), height = amvdec_cap_height(sess);
++	unsigned long luma = (unsigned long)ALIGN(width, 32) *
++			     ALIGN(height, 32);
+ 
+ 	/* the client's S_FMT may be smaller than what the stream needs */
+ 	if (sess->stream_width > ALIGN(sess->width, 32) ||
+@@ -269,8 +270,8 @@ bool amvdec_capture_buf_fits(struct amvdec_session *sess,
+ 	if (vb2_dma_contig_plane_dma_addr(vb, 0) ==
+ 	    vb2_dma_contig_plane_dma_addr(vb, 1))
+ 		return vb2_plane_size(vb, 0) >=
+-		       (unsigned long)ALIGN(sess->width, 64) *
+-		       ALIGN(sess->height, 32) * 3 / 2;
++		       (unsigned long)ALIGN(width, 64) *
++		       ALIGN(height, 32) * 3 / 2;
+ 
+ 	return vb2_plane_size(vb, 1) >= luma / 2;
+ }
+@@ -1046,6 +1047,7 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 	sess->change_seen = 0;
+ 	sess->width = width;
+ 	sess->height = height;
++	sess->half = false;	/* h96 0083: the client has to ask for it again */
+ 
+ 	dev_dbg(sess->core->dev, "Res. changed (%ux%u), DPB %u, bitdepth %u\n",
+ 		width, height, dpb_size, bitdepth);

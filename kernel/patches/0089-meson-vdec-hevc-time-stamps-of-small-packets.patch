@@ -1,0 +1,32 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0089] media: meson: vdec: hevc: time stamps of very small packets
+
+The driver finds the time stamp of a picture by its place in the stream. The HEVC core reports a place
+some bytes behind the header of the first slice. When the whole picture has only 60 bytes, as in a
+scene where nothing moves, that is already behind its end, among the zeros the packet is filled up
+with. The driver took them for the beginning of the next packet, as it is right for H.264: the picture
+got the time of the next one, and in the end one was left without any. The client threw it away.
+
+With 3000 pictures of 640x360 that happened several times in every run, now never.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/esparser.c b/drivers/staging/media/meson/vdec/esparser.c
+index e9e15d630..4016cfd08 100644
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -364,7 +364,15 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 
+ 	offset = esparser_get_offset(sess);
+ 
++	/*
++	 * h96 0089: a small packet is filled up with zeros. What the HEVC core calls the place of a
++	 * picture is some bytes behind the header of its first slice, and with a picture of 60 bytes
++	 * that may already be among those zeros. They belong to this picture, not to the next one as
++	 * with H.264, see amvdec_dst_buf_done_offset().
++	 */
+ 	ret = amvdec_add_ts(sess, vb->timestamp, vbuf->timecode, offset,
++			    sess->fmt_out->pixfmt == V4L2_PIX_FMT_HEVC ?
++			    max_t(u32, payload_size, ESPARSER_MIN_PACKET_SIZE) :
+ 			    payload_size, vbuf->flags);
+ 	if (ret) {
+ 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);

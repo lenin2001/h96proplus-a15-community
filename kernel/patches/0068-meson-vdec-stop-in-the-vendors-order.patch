@@ -1,0 +1,181 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0068] meson-vdec: stop a decoder in the order of the vendor
+
+A decoder that is stopped may be in the middle of a picture, and stopping its processor does not
+stop the rest of it. The driver cut its power and freed the buffers right away. The vendor's
+driver first closes the decoder's port to the memory and waits until that has come to rest. Do
+the same, free the buffers of HEVC and VP9 only after the power-off, and reset the parser before
+its buffer is freed.
+
+In 210 stops, among them 100 in the middle of a 4K picture, the port was at rest every time. So
+this is caution, not a cure for something that was seen.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index ae2165106..ea7e7fab1 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -12,6 +12,7 @@
+ #include <linux/mfd/syscon.h>
+ #include <linux/slab.h>
+ #include <linux/interrupt.h>
++#include <linux/reset.h>
+ #include <linux/kthread.h>
+ #include <media/v4l2-ioctl.h>
+ #include <media/v4l2-event.h>
+@@ -491,6 +492,8 @@ static void vdec_poweroff(struct amvdec_session *sess)
+ 		codec_ops->drain(sess);
+ 
+ 	vdec_ops->stop(sess);
++	/* h96 0068: the parser writes to the VIFIFO, which is freed next */
++	reset_control_reset(sess->core->esparser_reset);
+ 	clk_disable_unprepare(sess->core->dos_clk);
+ 	clk_disable_unprepare(sess->core->dos_parser_clk);
+ }
+diff --git a/drivers/staging/media/meson/vdec/vdec_1.c b/drivers/staging/media/meson/vdec/vdec_1.c
+index 47758f1ce..b5cdaa46f 100644
+--- a/drivers/staging/media/meson/vdec/vdec_1.c
++++ b/drivers/staging/media/meson/vdec/vdec_1.c
+@@ -149,6 +149,8 @@ static void __vdec_1_stop(struct amvdec_session *sess)
+ 	 */
+ 	synchronize_irq(core->irq);
+ 
++	amvdec_memory_close(core, DMC_PORT_VDEC_1);
++
+ 	amvdec_write_dos(core, DOS_SW_RESET0, BIT(12) | BIT(11));
+ 	amvdec_write_dos(core, DOS_SW_RESET0, 0);
+ 	amvdec_read_dos(core, DOS_SW_RESET0);
+@@ -198,6 +200,7 @@ static int vdec_1_start(struct amvdec_session *sess)
+ 		return ret;
+ 
+ 	amvdec_memory_first(core, DMC_AM5_CHAN_CTRL);
++	amvdec_memory_close(core, DMC_PORT_VDEC_1);
+ 
+ 	/* Enable power for VDEC_1 */
+ 	if (core->platform->revision == VDEC_REVISION_SM1) {
+@@ -229,6 +232,7 @@ static int vdec_1_start(struct amvdec_session *sess)
+ 				   GEN_PWR_ISO_VDEC_1, 0);
+ 	/* Reset DOS top registers */
+ 	amvdec_write_dos(core, DOS_VDEC_MCRCC_STALL_CTRL, 0);
++	amvdec_memory_open(core, DMC_PORT_VDEC_1);
+ 
+ 	amvdec_write_dos(core, GCLK_EN, 0x3ff);
+ 	amvdec_clear_dos_bits(core, MDEC_PIC_DC_CTRL, BIT(31));
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index 2ef5a118c..6310a2257 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -4,6 +4,7 @@
+  * Author: Maxime Jourdan <mjourdan@baylibre.com>
+  */
+ 
++#include <linux/iopoll.h>
+ #include <linux/gcd.h>
+ #include <linux/io.h>
+ #include <media/v4l2-mem2mem.h>
+@@ -1058,6 +1059,35 @@ void amvdec_memory_first(struct amvdec_core *core, u32 port)
+ }
+ EXPORT_SYMBOL_GPL(amvdec_memory_first);
+ 
++/*
++ * h96 0068: a decoder that is stopped may be in the middle of a picture, and stopping its
++ * processor does not stop the rest of it. So do what the vendor's driver does: close its port to
++ * the memory, wait until that has come to rest, and only then cut the power and free the buffers.
++ * The port is opened again when the decoder has power, clock and a reset behind it.
++ */
++#define DMC_REQ_CTRL	0x00
++#define DMC_CHAN_STS	0xc8
++
++void amvdec_memory_close(struct amvdec_core *core, u32 port)
++{
++	u32 val;
++
++	if (!core->dmc)
++		return;
++
++	writel(readl(core->dmc + DMC_REQ_CTRL) & ~port, core->dmc + DMC_REQ_CTRL);
++	if (readl_poll_timeout(core->dmc + DMC_CHAN_STS, val, val & port, 1, 10000))
++		dev_warn(core->dev, "memory port %#x does not come to rest\n", port);
++}
++EXPORT_SYMBOL_GPL(amvdec_memory_close);
++
++void amvdec_memory_open(struct amvdec_core *core, u32 port)
++{
++	if (core->dmc)
++		writel(readl(core->dmc + DMC_REQ_CTRL) | port, core->dmc + DMC_REQ_CTRL);
++}
++EXPORT_SYMBOL_GPL(amvdec_memory_open);
++
+ void amvdec_abort(struct amvdec_session *sess)
+ {
+ 	dev_info(sess->core->dev, "Aborting decoding session!\n");
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.h b/drivers/staging/media/meson/vdec/vdec_helpers.h
+index 729f7ad94..6fe62ea6c 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -143,4 +143,24 @@ void amvdec_abort(struct amvdec_session *sess);
+  * @port: control register of its port
+  */
+ void amvdec_memory_first(struct amvdec_core *core, u32 port);
++
++/* h96 0068: bits of the decoders' ports in DMC_REQ_CTRL and DMC_CHAN_STS */
++#define DMC_PORT_HEVC		BIT(4)
++#define DMC_PORT_VDEC_1		BIT(13)
++
++/**
++ * amvdec_memory_close() - shut a decoder off from the memory
++ *
++ * @port: bit of its port
++ *
++ * Returns when nothing is under way any more, or after 10 ms with a warning.
++ */
++void amvdec_memory_close(struct amvdec_core *core, u32 port);
++
++/**
++ * amvdec_memory_open() - let a decoder use the memory
++ *
++ * @port: bit of its port
++ */
++void amvdec_memory_open(struct amvdec_core *core, u32 port);
+ #endif
+diff --git a/drivers/staging/media/meson/vdec/vdec_hevc.c b/drivers/staging/media/meson/vdec/vdec_hevc.c
+index 55315f1c7..c03f5cb6f 100644
+--- a/drivers/staging/media/meson/vdec/vdec_hevc.c
++++ b/drivers/staging/media/meson/vdec/vdec_hevc.c
+@@ -129,8 +129,7 @@ static void __vdec_hevc_stop(struct amvdec_session *sess)
+ 	 */
+ 	synchronize_irq(core->irq);
+ 
+-	if (sess->priv)
+-		codec_ops->stop(sess);
++	amvdec_memory_close(core, DMC_PORT_HEVC);
+ 
+ 	/* Enable VDEC_HEVC Isolation */
+ 	if (core->platform->revision == VDEC_REVISION_SM1)
+@@ -151,6 +150,10 @@ static void __vdec_hevc_stop(struct amvdec_session *sess)
+ 	else
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
+ 				   GEN_PWR_VDEC_HEVC, GEN_PWR_VDEC_HEVC);
++
++	/* h96 0068: this frees memory that the decoder writes to */
++	if (sess->priv)
++		codec_ops->stop(sess);
+ }
+ 
+ static int vdec_hevc_stop(struct amvdec_session *sess)
+@@ -183,6 +186,7 @@ static int __vdec_hevc_start(struct amvdec_session *sess)
+ 	}
+ 
+ 	amvdec_memory_first(core, DMC_AXI4_CHAN_CTRL);
++	amvdec_memory_close(core, DMC_PORT_HEVC);
+ 
+ 	if (core->platform->revision == VDEC_REVISION_SM1) {
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
+@@ -218,6 +222,7 @@ static int __vdec_hevc_start(struct amvdec_session *sess)
+ 
+ 	amvdec_write_dos(core, DOS_SW_RESET3, 0xffffffff);
+ 	amvdec_write_dos(core, DOS_SW_RESET3, 0x00000000);
++	amvdec_memory_open(core, DMC_PORT_HEVC);
+ 
+ 	vdec_hevc_stbuf_init(sess);
+ 

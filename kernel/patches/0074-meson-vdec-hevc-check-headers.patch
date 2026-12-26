@@ -1,0 +1,225 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0074] meson-vdec: hevc: check what a damaged header says
+
+- The numbers in the lists of reference pictures, the size of the coding blocks and the length of
+  the order count are used as an index or in a shift. They are checked now;
+- when the first slice of a picture is lost, the others were written into the picture before, which
+  is a reference. They are left out;
+- "no buffer can come any more" was decided by a counter that also has a buffer which is on its
+  way into the queue at this moment. The session ended although it could have gone on;
+- the check whether the CAPTURE buffers fit looked at buffers that the client may be replacing at
+  the same time;
+- the diagnostic dump of decoded frames is gone. It read behind the end of the luma plane.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc.c b/drivers/staging/media/meson/vdec/codec_hevc.c
+index a7ac3af9a..cf1eada20 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -284,6 +284,7 @@ struct codec_hevc {
+ 	u32 prev_tid0_poc;
+ 	u32 slice_segment_addr;
+ 	u32 slice_addr;
++	u32 last_segment_addr;	/* h96 0074: of the current picture */
+ 	u32 ldc_flag;
+ 
+ 	/* Whether we detected the bitstream as 10-bit */
+@@ -365,6 +366,11 @@ static void codec_hevc_update_frame_refs(struct amvdec_session *sess,
+ 	if (total_num <= 0)
+ 		goto end;
+ 
++	/* h96 0074: a damaged header can name any number */
++	for (i = 0; i < ARRAY_SIZE(params->p.modification_list); i++)
++		if (mod_list[i] >= total_num)
++			mod_list[i] = 0;
++
+ 	for (i = 0; i < num_ref_idx_l0_active; i++) {
+ 		int cidx;
+ 
+@@ -856,7 +862,13 @@ static int codec_hevc_prepare_new_frame(struct amvdec_session *sess)
+ 	new_frame->vbuf = codec_hevc_get_buf(sess, &hevc->common);
+ 	if (!new_frame->vbuf) {
+ 		kfree(new_frame);
+-		if (!codec_hevc_no_buf_to_come(sess))
++		/*
++		 * h96 0074: count what has been seen. A buffer that is on its way into the
++		 * queue at this moment belonged to the driver already, but it was not among
++		 * those, and the session ended although it could have gone on.
++		 */
++		if (hevc->frames_num + hevc->common.bufs_refused <
++		    sess->num_dst_bufs)
+ 			return -EAGAIN;
+ 
+ 		dev_err(sess->core->dev,
+@@ -1354,7 +1366,7 @@ static void codec_hevc_update_col_frame(struct codec_hevc *hevc)
+ 	u32 col_from_l0 = param->p.collocated_from_l0_flag;
+ 
+ 	if (cur_frame->cur_slice_type == B_SLICE)
+-		list_no = 1 - col_from_l0;
++		list_no = !col_from_l0;
+ 
+ 	if (col_ref >= cur_frame->ref_num[list_no])
+ 		hevc->col_poc = INVALID_POC;
+@@ -1476,11 +1488,20 @@ static int codec_hevc_process_segment(struct amvdec_session *sess)
+ 			return ret;
+ 
+ 		codec_hevc_update_table(sess, &hevc->common, hevc->is_10bit);
+-	} else if (!hevc->cur_frame) {
+-		/* h96 0057: the beginning of this picture is lost, nowhere to write */
++		hevc->last_segment_addr = 0;
++	} else if (!hevc->cur_frame ||
++		   hevc->cur_frame->poc != hevc->curr_poc ||
++		   slice_segment_address <= hevc->last_segment_addr ||
++		   slice_segment_address >= hevc->lcu_total) {
++		/*
++		 * h96 0057: the beginning of this picture is lost, nowhere to write.
++		 * h96 0074: also if there was a picture before. The rest of the new one was
++		 * written into that, and it is a reference.
++		 */
+ 		codec_hevc_skip_segment(core);
+ 		return 0;
+ 	} else {
++		hevc->last_segment_addr = slice_segment_address;
+ 		hevc->cur_frame->cur_slice_idx++;
+ 		/*
+ 		 * h96 0057: every slice has a type of its own. With that of the first
+@@ -1513,6 +1534,17 @@ static int codec_hevc_process_segment(struct amvdec_session *sess)
+ 	return 0;
+ }
+ 
++/* h96 0074: sizes that no encoder makes, but a damaged header does. They end up in shifts. */
++static bool codec_hevc_rpm_valid(struct codec_hevc *hevc)
++{
++	union rpm_param *param = &hevc->rpm_param;
++	u32 log2_lcu = param->p.log2_min_coding_block_size_minus3 + 3 +
++		       param->p.log2_diff_max_min_coding_block_size;
++
++	return log2_lcu >= 4 && log2_lcu <= 6 &&
++	       param->p.log2_max_pic_order_cnt_lsb_minus4 <= 12;
++}
++
+ static int codec_hevc_process_rpm(struct codec_hevc *hevc)
+ {
+ 	union rpm_param *param = &hevc->rpm_param;
+@@ -1674,6 +1706,11 @@ static irqreturn_t codec_hevc_threaded_isr(struct amvdec_session *sess)
+ 
+ 	sess->keyframe_found = 1;
+ 	codec_hevc_fetch_rpm(sess);
++	if (!codec_hevc_rpm_valid(hevc)) {
++		dev_warn_ratelimited(core->dev_dec, "damaged header\n");
++		codec_hevc_skip_segment(core);
++		goto unlock;
++	}
+ 	if (codec_hevc_process_rpm(hevc)) {
+ 		/*
+ 		 * h96 0065: the pictures that still wait for their turn, before the client
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc_common.c b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+index 6c41a22a1..d3190954d 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+@@ -460,14 +460,6 @@ void codec_hevc_put_buf(struct codec_hevc_common *comm, unsigned int index)
+ }
+ EXPORT_SYMBOL_GPL(codec_hevc_put_buf);
+ 
+-bool codec_hevc_no_buf_to_come(struct amvdec_session *sess)
+-{
+-	struct vb2_queue *q = &sess->m2m_ctx->cap_q_ctx.q;
+-
+-	return atomic_read(&q->owned_by_drv_count) >= sess->num_dst_bufs;
+-}
+-EXPORT_SYMBOL_GPL(codec_hevc_no_buf_to_come);
+-
+ void codec_hevc_fill_mmu_map(struct amvdec_session *sess,
+ 			     struct codec_hevc_common *comm,
+ 			     struct vb2_buffer *vb,
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc_common.h b/drivers/staging/media/meson/vdec/codec_hevc_common.h
+index 9b68d5857..729c359bf 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.h
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.h
+@@ -127,7 +127,6 @@ struct vb2_v4l2_buffer *codec_hevc_get_buf(struct amvdec_session *sess,
+ void codec_hevc_put_buf(struct codec_hevc_common *comm, unsigned int index);
+ 
+ /* No buffer is with the client: waiting for one would be waiting for ever */
+-bool codec_hevc_no_buf_to_come(struct amvdec_session *sess);
+ 
+ /**
+  * codec_hevc_update_table() - Tell the hardware where the pictures are
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index cfde2928d..6fa04fe6a 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -16,12 +16,6 @@
+ 
+ #include <linux/moduleparam.h>
+ 
+-/* h96 (01.09.2026): vremennyj damp kadra. Skol'ko kadrov dampit'.
+- * Vklyuchat' pered proigryvaniem: echo 3 > .../parameters/h96_dump */
+-static int h96_dump;
+-module_param(h96_dump, int, 0644);
+-MODULE_PARM_DESC(h96_dump, "dump N decoded frames (luma+chroma bytes)");
+-
+ /* h96 0032: match a picture to the packet whose payload extends past its
+  * reported offset (see amvdec_dst_buf_done_offset); 0 = the old rule */
+ static bool ts_match_end = true;
+@@ -291,7 +285,12 @@ bool amvdec_capture_queue_fits(struct amvdec_session *sess)
+ 	for (i = 0; i < sess->num_dst_bufs; ++i) {
+ 		struct vb2_buffer *vb = vb2_get_buffer(q, i);
+ 
+-		if (vb && vb2_plane_cookie(vb, 0) &&
++		/*
++		 * h96 0074: only those that are here. The client may be giving another one
++		 * different memory at this moment, and it is checked when its turn comes.
++		 */
++		if (vb && READ_ONCE(vb->state) == VB2_BUF_STATE_ACTIVE &&
++		    vb2_plane_cookie(vb, 0) &&
+ 		    !amvdec_capture_buf_fits(sess, vb))
+ 			return false;
+ 	}
+@@ -588,47 +587,6 @@ static void dst_buf_done(struct amvdec_session *sess,
+ 	unsigned long irqflags;
+ 	bool lost = false;
+ 
+-	if (h96_dump > 0) {
+-		void *va = vb2_plane_vaddr(&vbuf->vb2_buf, 0);
+-
+-		if (va) {
+-			u8 *b = va;
+-			u32 stride = ALIGN(sess->width, 64);
+-			u32 uvoff = stride * ALIGN(sess->height, 32);
+-			u32 total = uvoff + uvoff / 2;
+-			u32 off, gran = 0;
+-			u8 first = b[64];
+-			char line[256];
+-			int n = 0, i;
+-
+-			/* gde konchaetsya odnorodnaya oblast' (dlya sploshnogo
+-			 * cveta eto granica lumy) */
+-			for (off = 4096; off < total; off += 4096) {
+-				if (b[off] != first) {
+-					gran = off;
+-					break;
+-				}
+-			}
+-
+-			for (i = 0; i < 40 && (u32)i * 65536 < total; i++)
+-				n += scnprintf(line + n, sizeof(line) - n,
+-					       "%02x", b[(u32)i * 65536]);
+-
+-			pr_info("h96 map w=%u h=%u stride=%u uvoff=%u total=%u\n",
+-				sess->width, sess->height, stride, uvoff, total);
+-			pr_info("h96 map granica=%u (stroka %u) bajt %02x -> %02x\n",
+-				gran, gran / stride, first,
+-				gran ? b[gran] : 0);
+-			pr_info("h96 map po64k: %s\n", line);
+-			pr_info("h96 map @0     : %*ph\n", 16, b + 64);
+-			pr_info("h96 map @gran  : %*ph\n", 16,
+-				b + (gran ? gran : 0) + 64);
+-			pr_info("h96 map @uvoff : %*ph\n", 16, b + uvoff + 64);
+-		} else {
+-			pr_info("h96 dump: vaddr NULL\n");
+-		}
+-		h96_dump--;
+-	}
+ 	switch (sess->pixfmt_cap) {
+ 	case V4L2_PIX_FMT_NV12M:
+ 		set_payload(&vbuf->vb2_buf, 0, output_size);

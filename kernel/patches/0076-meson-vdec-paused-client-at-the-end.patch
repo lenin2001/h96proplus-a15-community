@@ -1,0 +1,436 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0076] meson-vdec: the end of a stream and a client that pauses
+
+The driver decides by the time without pictures that an H.264 stream has come to its end. A client
+that pauses shortly before the end holds the buffers the decoder needs, so there are no pictures
+either: the end was reported, and the last pictures of the video were lost. For HEVC and VP9 a
+similar rule threw away a picture that was waiting for a buffer.
+
+Now the time does not count while the decoder waits for the client. The H.264 firmware reports that
+in a register the vendor's driver looks at as well, the other two codecs know it themselves.
+
+Besides: packets that are queued after V4L2_DEC_CMD_STOP wait for the START instead of going to a
+decoder that is at its end; V4L2_DEC_CMD_START during a drain is refused as the specification says;
+and the end is reported even if a buffer comes back at the very moment when none was found.
+
+Checked on the box with a client that keeps all buffers for 0.9 to 2.5 s, 25 to 40 pictures before
+the end of 300: H.264 lost 15 to 30 of them, now none. HEVC and VP9 lost none in this test.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_h264.c b/drivers/staging/media/meson/vdec/codec_h264.c
+index 2697baa01..b235e0530 100644
+--- a/drivers/staging/media/meson/vdec/codec_h264.c
++++ b/drivers/staging/media/meson/vdec/codec_h264.c
+@@ -542,6 +542,12 @@ static void codec_h264_program_capture_buf(struct amvdec_session *sess,
+ 	amvdec_reprogram_canvas_slot(sess, vb, ANC0_CANVAS_ADDR);
+ }
+ 
++/* The firmware says so itself, the vendor's driver looks at the same bit */
++static bool codec_h264_waits_for_capture(struct amvdec_session *sess)
++{
++	return amvdec_read_dos(sess->core, AV_SCRATCH_9) & BIT(31);
++}
++
+ struct amvdec_codec_ops codec_h264_ops = {
+ 	.start = codec_h264_start,
+ 	.stop = codec_h264_stop,
+@@ -550,6 +556,7 @@ struct amvdec_codec_ops codec_h264_ops = {
+ 	.threaded_isr = codec_h264_threaded_isr,
+ 	.can_recycle = codec_h264_can_recycle,
+ 	.recycle = codec_h264_recycle,
++	.waits_for_capture = codec_h264_waits_for_capture,
+ 	.eos_sequence = codec_h264_eos_sequence,
+ 	.resume = codec_h264_resume,
+ 	.program_capture_buf = codec_h264_program_capture_buf,
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc.c b/drivers/staging/media/meson/vdec/codec_hevc.c
+index cf1eada20..7fc262bb5 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc.c
+@@ -796,13 +796,20 @@ static void __codec_hevc_flush_output(struct amvdec_session *sess)
+  * hevc->lock, bez nego flush gonyaetsya s razborom ocherednogo kadra -
+  * progon 16 daval odin bityj kadr v khvoste.
+  */
+-static void codec_hevc_flush_output(struct amvdec_session *sess)
++static int codec_hevc_drain(struct amvdec_session *sess, bool force)
+ {
+ 	struct codec_hevc *hevc = sess->priv;
++	int ret = 0;
+ 
+ 	mutex_lock(&hevc->lock);
+-	__codec_hevc_flush_output(sess);
++	/* h96 0076: there is one more, it only waits for a buffer */
++	if (hevc->frame_pending && !force)
++		ret = -EAGAIN;
++	else
++		__codec_hevc_flush_output(sess);
+ 	mutex_unlock(&hevc->lock);
++
++	return ret;
+ }
+ 
+ static int codec_hevc_stop(struct amvdec_session *sess)
+@@ -1736,14 +1743,22 @@ static irqreturn_t codec_hevc_isr(struct amvdec_session *sess)
+ 	return IRQ_WAKE_THREAD;
+ }
+ 
++static bool codec_hevc_waits_for_capture(struct amvdec_session *sess)
++{
++	struct codec_hevc *hevc = sess->priv;
++
++	return hevc && READ_ONCE(hevc->frame_pending);
++}
++
+ struct amvdec_codec_ops codec_hevc_ops = {
+ 	.start = codec_hevc_start,
+ 	.stop = codec_hevc_stop,
+ 	.isr = codec_hevc_isr,
+ 	.threaded_isr = codec_hevc_threaded_isr,
+ 	.num_pending_bufs = codec_hevc_num_pending_bufs,
+-	.drain = codec_hevc_flush_output,
++	.drain = codec_hevc_drain,
+ 	.eos_sequence = codec_hevc_eos_sequence,
+ 	.resume = codec_hevc_resume,
+ 	.capture_available = codec_hevc_capture_available,
++	.waits_for_capture = codec_hevc_waits_for_capture,
+ };
+diff --git a/drivers/staging/media/meson/vdec/codec_vp9.c b/drivers/staging/media/meson/vdec/codec_vp9.c
+index 063dad127..296b8145d 100644
+--- a/drivers/staging/media/meson/vdec/codec_vp9.c
++++ b/drivers/staging/media/meson/vdec/codec_vp9.c
+@@ -715,12 +715,18 @@ static void codec_vp9_free_frame(struct codec_vp9 *vp9, struct vp9_frame *frame)
+ 	kfree(frame);
+ }
+ 
+-static void codec_vp9_flush_output(struct amvdec_session *sess)
++static int codec_vp9_drain(struct amvdec_session *sess, bool force)
+ {
+ 	struct codec_vp9 *vp9 = sess->priv;
+ 	struct vp9_frame *tmp, *n;
+ 
+ 	mutex_lock(&vp9->lock);
++	/* h96 0076: there is one more, it only waits for a buffer */
++	if (vp9->frame_pending && !force) {
++		mutex_unlock(&vp9->lock);
++		return -EAGAIN;
++	}
++
+ 	list_for_each_entry_safe(tmp, n, &vp9->ref_frames_list, list) {
+ 		if (!tmp->done) {
+ 			if (tmp->show)
+@@ -769,6 +775,7 @@ static void codec_vp9_flush_output(struct amvdec_session *sess)
+ 	}
+ 
+ 	mutex_unlock(&vp9->lock);
++	return 0;
+ }
+ 
+ static u32 codec_vp9_num_pending_bufs(struct amvdec_session *sess)
+@@ -2654,6 +2661,13 @@ static irqreturn_t codec_vp9_isr(struct amvdec_session *sess)
+ 	return IRQ_WAKE_THREAD;
+ }
+ 
++static bool codec_vp9_waits_for_capture(struct amvdec_session *sess)
++{
++	struct codec_vp9 *vp9 = sess->priv;
++
++	return vp9 && READ_ONCE(vp9->frame_pending);
++}
++
+ struct amvdec_codec_ops codec_vp9_ops = {
+ 	.start = codec_vp9_start,
+ 	.stop = codec_vp9_stop,
+@@ -2661,8 +2675,9 @@ struct amvdec_codec_ops codec_vp9_ops = {
+ 	.threaded_isr = codec_vp9_threaded_isr,
+ 	.num_pending_bufs = codec_vp9_num_pending_bufs,
+ 	.eos_sequence = codec_vp9_eos_sequence,
+-	.drain = codec_vp9_flush_output,
++	.drain = codec_vp9_drain,
+ 	.resume = codec_vp9_resume,
+ 	/* h96 0027 */
+ 	.capture_available = codec_vp9_capture_available,
++	.waits_for_capture = codec_vp9_waits_for_capture,
+ };
+diff --git a/drivers/staging/media/meson/vdec/esparser.c b/drivers/staging/media/meson/vdec/esparser.c
+index 290664203..3feefc9b4 100644
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -414,16 +414,23 @@ void esparser_queue_all_src(struct work_struct *work)
+ 	 * poslednikh kadrov (progon 15: h264 poteryal 4 khvostovykh).
+ 	 */
+ 	v4l2_m2m_for_each_src_buf_safe(sess->m2m_ctx, buf, n) {
++		/*
++		 * h96 0076: what was queued after the STOP belongs to the time after
++		 * V4L2_DEC_CMD_START. This decoder would do nothing with it.
++		 */
++		if (sess->should_stop && !sess->drain_src)
++			break;
+ 		if (esparser_queue(sess, &buf->vb) < 0)
+ 			break;
++		if (sess->should_stop)
++			sess->drain_src--;
+ 	}
+ 
+ 	/*
+ 	 * Vse realnye dannye v vififo - teper mozhno stavit
+ 	 * EOS-posledovatelnost, kotoraya dozhmet poslednij AU.
+ 	 */
+-	if (sess->should_stop && !sess->eos_queued &&
+-	    !v4l2_m2m_num_src_bufs_ready(sess->m2m_ctx)) {
++	if (sess->should_stop && !sess->eos_queued && !sess->drain_src) {
+ 		struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
+ 
+ 		if (codec_ops->eos_sequence) {
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index 41f69fe20..35f252818 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -252,6 +252,15 @@ static void vdec_wait_inactive(struct amvdec_session *sess)
+ 	}
+ }
+ 
++/* h96 0076: the client holds the buffers the decoder needs, for as long as it likes */
++static bool vdec_waits_for_capture(struct amvdec_session *sess)
++{
++	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
++
++	return codec_ops->waits_for_capture &&
++	       codec_ops->waits_for_capture(sess);
++}
++
+ /*
+  * Otlozhennyj drain po V4L2_DEC_CMD_STOP.
+  *
+@@ -275,6 +284,14 @@ static void vdec_drain_work(struct work_struct *work)
+ 	if (!sess->should_stop)
+ 		return;
+ 
++	/*
++	 * h96 0076: not everything has reached the decoder, or it waits for a client that has
++	 * paused. Then nothing changes here either, and after a second the last pictures of the
++	 * video were thrown away.
++	 */
++	if (!sess->eos_queued || vdec_waits_for_capture(sess))
++		goto not_yet;
++
+ 	if (queued == sess->drain_prev_queued)
+ 		sess->drain_stable_ticks++;
+ 	else
+@@ -299,7 +316,8 @@ static void vdec_drain_work(struct work_struct *work)
+ 			 * posle vyzova, a ne do nego, inache eos_work mog
+ 			 * otdat LAST parallelno s vydachej hvosta.
+ 			 */
+-			codec_ops->drain(sess);
++			if (codec_ops->drain(sess, false))
++				goto not_yet;
+ 			spin_lock_irqsave(&sess->eos_lock, flags);
+ 			sess->drain_done = 1;
+ 			spin_unlock_irqrestore(&sess->eos_lock, flags);
+@@ -309,6 +327,12 @@ static void vdec_drain_work(struct work_struct *work)
+ 	}
+ 
+ 	schedule_delayed_work(&sess->drain_work, msecs_to_jiffies(100));
++	return;
++
++not_yet:
++	sess->drain_stable_ticks = 0;
++	sess->drain_total_ticks = 0;
++	schedule_delayed_work(&sess->drain_work, msecs_to_jiffies(50));
+ }
+ 
+ /*
+@@ -381,6 +405,13 @@ static void vdec_eos_work(struct work_struct *work)
+ 	    !sess->should_stop || sess->last_sent)
+ 		goto out;
+ 
++	/* h96 0076: see vdec_drain_work(). The time does not count, neither that without pictures */
++	if (!sess->drain_done && vdec_waits_for_capture(sess)) {
++		sess->stop_jiffies = now;
++		sess->last_dst_jiffies = now;
++		goto again;
++	}
++
+ 	if (codec_ops->drain) {
+ 		if (!sess->drain_done)
+ 			goto not_done;
+@@ -404,12 +435,16 @@ static void vdec_eos_work(struct work_struct *work)
+ 	forced = true;
+ 
+ terminate:
++	/*
++	 * terminator dolzhen, no bufera net - ego vernet QBUF
++	 * h96 0076: the flag first. A buffer that came between the look into the queue and the
++	 * flag saw none, and the end of the video was never reported.
++	 */
++	WRITE_ONCE(sess->eos_pending, 1);
++	smp_mb();	/* pairs with the lock of the ready list in v4l2_m2m_buf_queue() */
+ 	vbuf = v4l2_m2m_dst_buf_remove(sess->m2m_ctx);
+-	if (!vbuf) {
+-		/* terminator dolzhen, no bufera net - ego vernet QBUF */
+-		sess->eos_pending = 1;
++	if (!vbuf)
+ 		goto out;
+-	}
+ 	sess->eos_pending = 0;
+ 
+ 	if (READ_ONCE(drain_fail_once)) {
+@@ -489,7 +524,7 @@ static void vdec_poweroff(struct amvdec_session *sess)
+ 	sess->should_stop = 1;
+ 	vdec_wait_inactive(sess);
+ 	if (codec_ops->drain)
+-		codec_ops->drain(sess);
++		codec_ops->drain(sess, true);
+ 
+ 	vdec_ops->stop(sess);
+ 	/* h96 0068: the parser writes to the VIFIFO, which is freed next */
+@@ -745,6 +780,7 @@ static void vdec_drain(struct amvdec_session *sess)
+ 	spin_unlock_irqrestore(&sess->eos_lock, flags);
+ 
+ 	v4l2_m2m_mark_stopped(sess->m2m_ctx);
++	sess->drain_src = v4l2_m2m_num_src_bufs_ready(sess->m2m_ctx);
+ 
+ 	/*
+ 	 * EOS stavit kormilka (esparser_queue_all_src) POSLE poslednego
+@@ -769,12 +805,13 @@ static void vdec_drain(struct amvdec_session *sess)
+  * h96 0071: a badly damaged picture can make the HEVC core stand still, without any interrupt. The
+  * client waited for pictures for good then. H.264 is watched by vdec_recycle_thread().
+  *
+- * It is a stall only if data and a free CAPTURE buffer are there and nothing has happened for two
+- * seconds: without a buffer the decoder waits for the client, which may have paused. What the
+- * parser leaves in the FIFO at the end of a stream is less than 0x200 bytes.
++ * It is a stall if nothing has happened for two seconds although packets are waiting that no
++ * picture belongs to. The FIFO tells nothing: a decoder that has lost the end of a picture has
++ * swallowed all of them. A few packets are normal, parameter sets for example.
+  */
+ #define VDEC_STALL_TICK_MS	500
+ #define VDEC_STALL_TICKS	4
++#define VDEC_STALL_PACKETS	4
+ 
+ static void vdec_stall_work(struct work_struct *work)
+ {
+@@ -782,17 +819,19 @@ static void vdec_stall_work(struct work_struct *work)
+ 		container_of(to_delayed_work(work), struct amvdec_session,
+ 			     stall_work);
+ 	u64 last_irq = READ_ONCE(sess->last_irq_jiffies);
+-	u32 level = sess->fmt_out->vdec_ops->vififo_level(sess);
++	int waiting = atomic_read(&sess->esparser_queued_bufs) -
++		      (int)sess->fmt_out->codec_ops->num_pending_bufs(sess);
+ 
+-	if (sess->status == STATUS_NEEDS_RESUME || level <= 0x200 ||
+-	    !v4l2_m2m_num_dst_bufs_ready(sess->m2m_ctx) ||
++	if (sess->status == STATUS_NEEDS_RESUME || sess->restart ||
++	    sess->drain_done || sess->last_sent ||
++	    waiting <= VDEC_STALL_PACKETS || vdec_waits_for_capture(sess) ||
+ 	    last_irq != sess->stall_irq_jiffies) {
+ 		sess->stall_irq_jiffies = last_irq;
+ 		sess->stall_ticks = 0;
+ 	} else if (++sess->stall_ticks >= VDEC_STALL_TICKS) {
+ 		dev_err(sess->core->dev,
+-			"h96: the decoder stands still, %u bytes are waiting\n",
+-			level);
++			"h96: the decoder stands still, %d packets are waiting\n",
++			waiting);
+ 		amvdec_abort(sess);
+ 		return;
+ 	}
+@@ -854,7 +893,7 @@ static int vdec_session_start(struct amvdec_session *sess)
+ 	sess->restart = 0;
+ 	sess->stopping = 0;
+ 
+-	if (!vdec_codec_needs_recycle(sess)) {
++	if (sess->fmt_out->codec_ops->num_pending_bufs) {
+ 		sess->stall_ticks = 0;
+ 		schedule_delayed_work(&sess->stall_work,
+ 				      msecs_to_jiffies(VDEC_STALL_TICK_MS));
+@@ -1129,7 +1168,7 @@ static void vdec_stop_streaming(struct vb2_queue *q)
+ 	} else {
+ 		/* Drain remaining refs if was still running */
+ 		if (sess->status >= STATUS_RUNNING && codec_ops->drain)
+-			codec_ops->drain(sess);
++			codec_ops->drain(sess, true);
+ 
+ 		/*
+ 		 * h96 0064: a new size inside the stream comes through here, and the client frees
+@@ -1454,7 +1493,11 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ 	if (!sess->streamon_out || !sess->streamon_cap || sess->stopping)
+ 		goto unlock;
+ 
+-	if (cmd->cmd == V4L2_DEC_CMD_START) {
++	if (cmd->cmd == V4L2_DEC_CMD_START && sess->should_stop &&
++	    !sess->last_sent) {
++		/* h96 0076: the drain is under way, only VIDIOC_STREAMOFF ends it earlier */
++		ret = -EBUSY;
++	} else if (cmd->cmd == V4L2_DEC_CMD_START) {
+ 		cancel_delayed_work_sync(&sess->drain_work);
+ 		cancel_delayed_work_sync(&sess->eos_work);
+ 		v4l2_m2m_clear_state(sess->m2m_ctx);
+@@ -1470,6 +1513,8 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ 		if (sess->eos_queued || sess->drain_done || sess->last_sent)
+ 			sess->restart = 1;
+ 		vdec_eos_reset(sess);
++		/* h96 0076: what came after the end has waited, see esparser_queue_all_src() */
++		schedule_work(&sess->esparser_queue_work);
+ 	} else if (cmd->cmd == V4L2_DEC_CMD_STOP) {
+ 		/*
+ 		 * h96 0069: a restart may be on its way, it takes the drain along.
+diff --git a/drivers/staging/media/meson/vdec/vdec.h b/drivers/staging/media/meson/vdec/vdec.h
+index 2e0c732ff..98ba321f7 100644
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -133,12 +133,15 @@ struct amvdec_ops {
+  *		 a dst buffer
+  * @recycle: optional call to tell the codec to recycle a dst buffer. Must go
+  *	     in pair with @can_recycle
+- * @drain: optional call if the codec has a custom way of draining
++ * @drain: optional: gives out all pictures. -EAGAIN if one still waits for a CAPTURE
++ *	   buffer, unless @force is set: the session ends
+  * @resume: optional call to resume after a resolution change
+  * @capture_available: optional call when userspace queues back a CAPTURE buffer
+  *		       and the codec may owe the firmware a deferred frame
++ * @waits_for_capture: optional: the decoder cannot go on until the client returns
++ *		       a CAPTURE buffer
+  * @eos_sequence: optional call to get an end sequence to send to esparser
+- *		  for flush. Mutually exclusive with @drain.
++ *		  for flush. With @drain, that is called when it has been decoded.
+  * @isr: mandatory call when the ISR triggers
+  * @threaded_isr: mandatory call for the threaded ISR
+  */
+@@ -150,7 +153,7 @@ struct amvdec_codec_ops {
+ 	u32 (*num_pending_bufs)(struct amvdec_session *sess);
+ 	int (*can_recycle)(struct amvdec_core *core);
+ 	void (*recycle)(struct amvdec_core *core, u32 buf_idx);
+-	void (*drain)(struct amvdec_session *sess);
++	int (*drain)(struct amvdec_session *sess, bool force);
+ 	void (*resume)(struct amvdec_session *sess);
+ 	/*
+ 	 * h96: refresh ODNOGO pozdno-zakveshennogo CAPTURE-slota posle
+@@ -176,6 +179,7 @@ struct amvdec_codec_ops {
+ 	 */
+ 	void (*capture_available)(struct amvdec_session *sess,
+ 				  struct vb2_buffer *vb);
++	bool (*waits_for_capture)(struct amvdec_session *sess);
+ 	const u8 * (*eos_sequence)(u32 *len);
+ 	irqreturn_t (*isr)(struct amvdec_session *sess);
+ 	irqreturn_t (*threaded_isr)(struct amvdec_session *sess);
+@@ -329,6 +333,7 @@ struct amvdec_session {
+ 	unsigned int eos_gen;		/* +1 na kazhdom STOP/START/stream on/off */
+ 	unsigned int eos_armed_gen;	/* pokolenie, k kotoromu otnositsya STOP */
+ 	unsigned int drain_done;	/* codec_ops->drain() VERNULSYA: hvost DPB otdan */
++	unsigned int drain_src;		/* h96 0076: OUTPUT buffers queued before the STOP */
+ 	unsigned int eos_pending;	/* LAST dolzhen ujti, no net CAPTURE: zhdem QBUF */
+ 	unsigned int frames_after_last;	/* realnye kadry posle LAST - poteryany */
+ 
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index 3fc051ffa..9329a26ee 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -619,8 +619,9 @@ static void dst_buf_done(struct amvdec_session *sess,
+ 		/* klient uzhe poluchil LAST: etot kadr on ne uvidit */
+ 		sess->frames_after_last++;
+ 		lost = true;
+-	} else if (sess->should_stop && !codec_ops->drain &&
++	} else if (sess->should_stop && !codec_ops->drain && sess->eos_queued &&
+ 		   atomic_read(&sess->esparser_queued_bufs) <= 1) {
++		/* h96 0076: eos_queued: there may be packets that the decoder has not got yet */
+ 		/*
+ 		 * Tolko dlya kodekov BEZ .drain: u vp9/hevc hvost DPB vydaet
+ 		 * drain() pachkoj, i LAST na pervom kadre pachki otrezal by

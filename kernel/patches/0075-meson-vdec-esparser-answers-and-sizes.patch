@@ -1,0 +1,463 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0075] meson-vdec: esparser: lost answers, sizes from the stream
+
+- The driver cleared the flag "parser has finished" after it had given the command. When the
+  parser was faster, the packet was reported as damaged after 200 ms, although it had arrived;
+- the index of a VP9 superframe comes from the stream. With the numbers of a damaged one the
+  pictures were moved around in memory that is not ours;
+- a packet that leaves no room for the start code at its end was sent all the same. The parser
+  read on behind the buffer and never came to an end;
+- there was no such start code behind the end sequences. At the end of every video the parser did not
+  answer, and nobody could use the queues for 200 ms;
+- a VP9 packet with hidden pictures only left its time stamp to the next picture;
+- failed packets are taken back by their place in the list, not by their time stamp: two packets
+  may have the same one.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/esparser.c b/drivers/staging/media/meson/vdec/esparser.c
+index 908e05341..290664203 100644
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -7,12 +7,14 @@
+  * It reads bitstream buffers and feeds them to the VIFIFO
+  */
+ 
++#include <linux/completion.h>
+ #include <linux/init.h>
+ #include <linux/ioctl.h>
+ #include <linux/list.h>
+ #include <linux/module.h>
+ #include <linux/reset.h>
+ #include <linux/interrupt.h>
++#include <linux/unaligned.h>
+ #include <media/videobuf2-dma-contig.h>
+ #include <media/v4l2-mem2mem.h>
+ 
+@@ -53,8 +55,7 @@
+ #define SEARCH_PATTERN_LEN	512
+ #define VP9_HEADER_SIZE		16
+ 
+-static DECLARE_WAIT_QUEUE_HEAD(wq);
+-static int search_done;
++static DECLARE_COMPLETION(search_done);
+ 
+ static irqreturn_t esparser_isr(int irq, void *dev)
+ {
+@@ -67,117 +68,95 @@ static irqreturn_t esparser_isr(int irq, void *dev)
+ 	if (int_status & PARSER_INTSTAT_SC_FOUND) {
+ 		amvdec_write_parser(core, PFIFO_RD_PTR, 0);
+ 		amvdec_write_parser(core, PFIFO_WR_PTR, 0);
+-		search_done = 1;
+-		wake_up_interruptible(&wq);
++		complete(&search_done);
+ 	}
+ 
+ 	return IRQ_HANDLED;
+ }
+ 
++/* frame_marker 10, two bits of the profile, show_existing_frame, frame_type, show_frame */
++static bool vp9_frame_is_shown(u8 b)
++{
++	if ((b & 0x30) == 0x30)		/* profile 3 has one bit more in front of them */
++		b <<= 1;
++
++	return b & (BIT(3) | BIT(1));
++}
++
+ /*
+  * VP9 frame headers need to be appended by a 16-byte long
+  * Amlogic custom header
+  */
+-static int vp9_update_header(struct amvdec_core *core, struct vb2_buffer *buf)
++static int vp9_update_header(struct amvdec_core *core, struct vb2_buffer *buf,
++			     bool *shown)
+ {
+-	u8 *dp;
++	u32 frame_size[8], offset[8];
++	u32 dsize = vb2_get_plane_payload(buf, 0);
++	u8 *dp = vb2_plane_vaddr(buf, 0);
++	u32 num_frames = 1, total = 0;
+ 	u8 marker;
+-	int dsize;
+-	int num_frames, cur_frame;
+-	int cur_mag, mag, mag_ptr;
+-	int frame_size[8], tot_frame_size[8];
+-	int total_datasize = 0;
+-	int new_frame_size;
+-	unsigned char *old_header = NULL;
+-
+-	dp = (uint8_t *)vb2_plane_vaddr(buf, 0);
+-	dsize = vb2_get_plane_payload(buf, 0);
+-
+-	if (dsize == vb2_plane_size(buf, 0)) {
+-		dev_warn(core->dev, "%s: unable to update header\n", __func__);
++	int i, j;
++
++	if (!dp || !dsize)
+ 		return 0;
+-	}
+ 
++	/*
++	 * A superframe: several pictures in one packet, and an index of their sizes behind them.
++	 *
++	 * h96 0075: check these numbers. They come from the stream, and with those of a damaged
++	 * packet the pictures were moved around in memory that is not ours.
++	 */
++	frame_size[0] = dsize;
+ 	marker = dp[dsize - 1];
+ 	if ((marker & 0xe0) == 0xc0) {
+-		num_frames = (marker & 0x7) + 1;
+-		mag = ((marker >> 3) & 0x3) + 1;
+-		mag_ptr = dsize - mag * num_frames - 2;
+-		if (dp[mag_ptr] != marker)
+-			return 0;
+-
+-		mag_ptr++;
+-		for (cur_frame = 0; cur_frame < num_frames; cur_frame++) {
+-			frame_size[cur_frame] = 0;
+-			for (cur_mag = 0; cur_mag < mag; cur_mag++) {
+-				frame_size[cur_frame] |=
+-					(dp[mag_ptr] << (cur_mag * 8));
+-				mag_ptr++;
++		u32 frames = (marker & 0x7) + 1;
++		u32 mag = ((marker >> 3) & 0x3) + 1;
++		u32 index_size = mag * frames + 2;
++
++		if (index_size < dsize && dp[dsize - index_size] == marker) {
++			const u8 *p = dp + dsize - index_size + 1;
++			u32 left = dsize - index_size;
++
++			num_frames = frames;
++			for (i = 0; i < num_frames; i++) {
++				frame_size[i] = 0;
++				for (j = 0; j < mag; j++)
++					frame_size[i] |= (u32)*p++ << (j * 8);
++				if (!frame_size[i] || frame_size[i] > left) {
++					dev_warn_ratelimited(core->dev,
++							     "damaged VP9 superframe\n");
++					return 0;
++				}
++				left -= frame_size[i];
+ 			}
+-			if (cur_frame == 0)
+-				tot_frame_size[cur_frame] =
+-					frame_size[cur_frame];
+-			else
+-				tot_frame_size[cur_frame] =
+-					tot_frame_size[cur_frame - 1] +
+-					frame_size[cur_frame];
+-			total_datasize += frame_size[cur_frame];
+ 		}
+-	} else {
+-		num_frames = 1;
+-		frame_size[0] = dsize;
+-		tot_frame_size[0] = dsize;
+-		total_datasize = dsize;
+ 	}
+ 
+-	new_frame_size = total_datasize + num_frames * VP9_HEADER_SIZE;
++	*shown = false;
++	for (i = 0; i < num_frames; i++) {
++		offset[i] = total;
++		*shown |= vp9_frame_is_shown(dp[total]);
++		total += frame_size[i];
++	}
+ 
+-	if (new_frame_size >= vb2_plane_size(buf, 0)) {
++	if (total + num_frames * VP9_HEADER_SIZE > vb2_plane_size(buf, 0)) {
+ 		dev_warn(core->dev, "%s: unable to update header\n", __func__);
+ 		return 0;
+ 	}
+ 
+-	for (cur_frame = num_frames - 1; cur_frame >= 0; cur_frame--) {
+-		int framesize = frame_size[cur_frame];
+-		int framesize_header = framesize + 4;
+-		int oldframeoff = tot_frame_size[cur_frame] - framesize;
+-		int outheaderoff =  oldframeoff + cur_frame * VP9_HEADER_SIZE;
+-		u8 *fdata = dp + outheaderoff;
+-		u8 *old_framedata = dp + oldframeoff;
+-
+-		memmove(fdata + VP9_HEADER_SIZE, old_framedata, framesize);
+-
+-		fdata[0] = (framesize_header >> 24) & 0xff;
+-		fdata[1] = (framesize_header >> 16) & 0xff;
+-		fdata[2] = (framesize_header >> 8) & 0xff;
+-		fdata[3] = (framesize_header >> 0) & 0xff;
+-		fdata[4] = ((framesize_header >> 24) & 0xff) ^ 0xff;
+-		fdata[5] = ((framesize_header >> 16) & 0xff) ^ 0xff;
+-		fdata[6] = ((framesize_header >> 8) & 0xff) ^ 0xff;
+-		fdata[7] = ((framesize_header >> 0) & 0xff) ^ 0xff;
+-		fdata[8] = 0;
+-		fdata[9] = 0;
+-		fdata[10] = 0;
+-		fdata[11] = 1;
+-		fdata[12] = 'A';
+-		fdata[13] = 'M';
+-		fdata[14] = 'L';
+-		fdata[15] = 'V';
+-
+-		if (!old_header) {
+-			/* nothing */
+-		} else if (old_header > fdata + 16 + framesize) {
+-			dev_dbg(core->dev, "%s: data has gaps, setting to 0\n",
+-				__func__);
+-			memset(fdata + 16 + framesize, 0,
+-			       (old_header - fdata + 16 + framesize));
+-		} else if (old_header < fdata + 16 + framesize) {
+-			dev_err(core->dev, "%s: data overwritten\n", __func__);
+-		}
+-		old_header = fdata;
++	/* from the last one, each moves behind the headers of those before it */
++	for (i = num_frames - 1; i >= 0; i--) {
++		u8 *header = dp + offset[i] + i * VP9_HEADER_SIZE;
++
++		memmove(header + VP9_HEADER_SIZE, dp + offset[i],
++			frame_size[i]);
++		put_unaligned_be32(frame_size[i] + 4, header);
++		put_unaligned_be32(~(frame_size[i] + 4), header + 4);
++		put_unaligned_be32(1, header + 8);
++		memcpy(header + 12, "AMLV", 4);
+ 	}
+ 
+-	return new_frame_size;
++	return total + num_frames * VP9_HEADER_SIZE;
+ }
+ 
+ /* Pad the packet to at least 4KiB bytes otherwise the VDEC unit won't trigger
+@@ -185,25 +164,27 @@ static int vp9_update_header(struct amvdec_core *core, struct vb2_buffer *buf)
+  * Also append a start code 000001ff at the end to trigger
+  * the ESPARSER interrupt.
+  */
+-static u32 esparser_pad_start_code(struct amvdec_core *core,
++static int esparser_pad_start_code(struct amvdec_core *core,
+ 				   struct vb2_buffer *vb,
+ 				   u32 payload_size)
+ {
+ 	u32 pad_size = 0;
+ 	u8 *vaddr = vb2_plane_vaddr(vb, 0);
+ 
+-	if (payload_size < ESPARSER_MIN_PACKET_SIZE) {
++	if (payload_size < ESPARSER_MIN_PACKET_SIZE)
+ 		pad_size = ESPARSER_MIN_PACKET_SIZE - payload_size;
+-		memset(vaddr + payload_size, 0, pad_size);
+-	}
+ 
+-	if ((payload_size + pad_size + SEARCH_PATTERN_LEN) >
+-						vb2_plane_size(vb, 0)) {
++	/*
++	 * h96 0075: the parser reads all this. Without the start code it never came to an end,
++	 * and it read on behind the buffer.
++	 */
++	if (!vaddr || payload_size + pad_size + SEARCH_PATTERN_LEN >
++		      vb2_plane_size(vb, 0)) {
+ 		dev_warn(core->dev, "%s: unable to pad start code\n", __func__);
+-		return pad_size;
++		return -EINVAL;
+ 	}
+ 
+-	memset(vaddr + payload_size + pad_size, 0, SEARCH_PATTERN_LEN);
++	memset(vaddr + payload_size, 0, pad_size + SEARCH_PATTERN_LEN);
+ 	vaddr[payload_size + pad_size]     = 0x00;
+ 	vaddr[payload_size + pad_size + 1] = 0x00;
+ 	vaddr[payload_size + pad_size + 2] = 0x01;
+@@ -212,9 +193,18 @@ static u32 esparser_pad_start_code(struct amvdec_core *core,
+ 	return pad_size;
+ }
+ 
++/* Returns 0 when the parser has not come to the end, it does not touch the data any more then */
+ static int
+ esparser_write_data(struct amvdec_core *core, dma_addr_t addr, u32 size)
+ {
++	unsigned long left;
++
++	/*
++	 * h96 0075: before the command. The parser can be faster than the CPU gets here again,
++	 * and an answer that was forgotten afterwards cost the packet and 200 ms.
++	 */
++	reinit_completion(&search_done);
++
+ 	amvdec_write_parser(core, PFIFO_RD_PTR, 0);
+ 	amvdec_write_parser(core, PFIFO_WR_PTR, 0);
+ 	amvdec_write_parser(core, PARSER_CONTROL,
+@@ -228,8 +218,11 @@ esparser_write_data(struct amvdec_core *core, dma_addr_t addr, u32 size)
+ 			    (7 << FETCH_ENDIAN_BIT) |
+ 			    (size + SEARCH_PATTERN_LEN));
+ 
+-	search_done = 0;
+-	return wait_event_interruptible_timeout(wq, search_done, (HZ / 5));
++	left = wait_for_completion_timeout(&search_done, HZ / 5);
++	if (!left)
++		amvdec_write_parser(core, PARSER_FETCH_CMD, 0);
++
++	return left;
+ }
+ 
+ static u32 esparser_vififo_get_free_space(struct amvdec_session *sess)
+@@ -254,8 +247,9 @@ static u32 esparser_vififo_get_free_space(struct amvdec_session *sess)
+ 
+ int esparser_queue_eos(struct amvdec_core *core, const u8 *data, u32 len)
+ {
++	static const u8 start_code[] = { 0x00, 0x00, 0x01, 0xff };
+ 	struct device *dev = core->dev;
+-	void *eos_vaddr;
++	u8 *eos_vaddr;
+ 	dma_addr_t eos_paddr;
+ 	int ret;
+ 
+@@ -265,6 +259,13 @@ int esparser_queue_eos(struct amvdec_core *core, const u8 *data, u32 len)
+ 		return -ENOMEM;
+ 
+ 	memcpy(eos_vaddr, data, len);
++
++	/*
++	 * h96 0075: the parser looks for this behind the data and never answered without it. Nobody
++	 * could use the queues for 200 ms at the end of every video.
++	 */
++	memcpy(eos_vaddr + len, start_code, sizeof(start_code));
++
+ 	ret = esparser_write_data(core, eos_paddr, len);
+ 	dma_free_coherent(dev, len + SEARCH_PATTERN_LEN,
+ 			  eos_vaddr, eos_paddr);
+@@ -297,8 +298,9 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 	u32 payload_size = vb2_get_plane_payload(vb, 0);
+ 	dma_addr_t phy = vb2_dma_contig_plane_dma_addr(vb, 0);
+ 	u32 num_dst_bufs = 0;
++	bool shown = true;
+ 	u32 offset;
+-	u32 pad_size;
++	int pad_size;
+ 
+ 	/*
+ 	 * When max ref frame is held by VP9, this should be -= 3 to prevent a
+@@ -314,10 +316,16 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 			num_dst_bufs = codec_ops->num_pending_bufs(sess);
+ 
+ 		num_dst_bufs += v4l2_m2m_num_dst_bufs_ready(sess->m2m_ctx);
+-		num_dst_bufs -= 3;
+ 
++		/*
++		 * h96 0075: up to three means that the client has not set them up yet, or that
++		 * it holds almost all of them. There is no limit then, and there never was one
++		 * below three, because the subtraction wrapped around.
++		 */
+ 		if (esparser_vififo_get_free_space(sess) < payload_size ||
+-		    atomic_read(&sess->esparser_queued_bufs) >= num_dst_bufs)
++		    (num_dst_bufs > 3 &&
++		     atomic_read(&sess->esparser_queued_bufs) >=
++		     num_dst_bufs - 3))
+ 			return -EAGAIN;
+ 
+ 	} else if (esparser_vififo_get_free_space(sess) < payload_size) {
+@@ -332,7 +340,7 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 			    payload_size, vbuf->flags);
+ 	if (ret) {
+ 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+-		return ret;
++		return 0;	/* gone, on with the next one */
+ 	}
+ 
+ 	dev_dbg(core->dev, "esparser: ts = %llu pld_size = %u offset = %08X flags = %08X\n",
+@@ -343,30 +351,39 @@ esparser_queue(struct amvdec_session *sess, struct vb2_v4l2_buffer *vbuf)
+ 	vbuf->sequence = sess->sequence_out++;
+ 
+ 	if (sess->fmt_out->pixfmt == V4L2_PIX_FMT_VP9) {
+-		payload_size = vp9_update_header(core, vb);
++		payload_size = vp9_update_header(core, vb, &shown);
+ 
+ 		/* If unable to alter buffer to add headers */
+ 		if (payload_size == 0) {
+-			amvdec_remove_ts(sess, vb->timestamp);
++			atomic_inc(&sess->esparser_queued_bufs);
++			amvdec_remove_last_ts(sess);
+ 			v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+ 
+ 			return 0;
+ 		}
+ 	}
+ 
++	/*
++	 * h96 0075: counted before it can be decoded. A fast decoder was done with a small packet
++	 * before it was counted, for a moment the number was one too low, and at the end of the
++	 * stream that counts.
++	 */
++	atomic_inc(&sess->esparser_queued_bufs);
++	/* a packet with hidden pictures only: its time stamp went to the next picture */
++	if (!shown)
++		amvdec_remove_last_ts(sess);
+ 	pad_size = esparser_pad_start_code(core, vb, payload_size);
+-	ret = esparser_write_data(core, phy, payload_size + pad_size);
+-
+-	if (ret <= 0) {
++	if (pad_size >= 0)
++		ret = esparser_write_data(core, phy, payload_size + pad_size);
++	if (pad_size < 0 || !ret) {
+ 		dev_warn(core->dev, "esparser: input parsing error\n");
+-		amvdec_remove_ts(sess, vb->timestamp);
++		if (shown)
++			amvdec_remove_last_ts(sess);
+ 		v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_ERROR);
+-		amvdec_write_parser(core, PARSER_FETCH_CMD, 0);
+ 
+ 		return 0;
+ 	}
+ 
+-	atomic_inc(&sess->esparser_queued_bufs);
+ 	v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
+ 
+ 	return 0;
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index 6fa04fe6a..3fc051ffa 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -488,26 +488,26 @@ int amvdec_add_ts(struct amvdec_session *sess, u64 ts,
+ }
+ EXPORT_SYMBOL_GPL(amvdec_add_ts);
+ 
+-void amvdec_remove_ts(struct amvdec_session *sess, u64 ts)
++/*
++ * h96 0075: takes back what amvdec_add_ts() has just done, and the count of esparser_queue(). By its
++ * place, not by its time: two packets may have the same one.
++ */
++void amvdec_remove_last_ts(struct amvdec_session *sess)
+ {
+ 	struct amvdec_timestamp *tmp;
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&sess->ts_spinlock, flags);
+-	list_for_each_entry(tmp, &sess->timestamps, list) {
+-		if (tmp->ts == ts) {
+-			list_del(&tmp->list);
+-			kfree(tmp);
+-			goto unlock;
+-		}
++	if (!list_empty(&sess->timestamps)) {
++		tmp = list_last_entry(&sess->timestamps,
++				      struct amvdec_timestamp, list);
++		list_del(&tmp->list);
++		kfree(tmp);
++		atomic_dec(&sess->esparser_queued_bufs);
+ 	}
+-	dev_warn(sess->core->dev_dec,
+-		 "Couldn't remove buffer with timestamp %llu from list\n", ts);
+-
+-unlock:
+ 	spin_unlock_irqrestore(&sess->ts_spinlock, flags);
+ }
+-EXPORT_SYMBOL_GPL(amvdec_remove_ts);
++EXPORT_SYMBOL_GPL(amvdec_remove_last_ts);
+ 
+ /*
+  * h96 0036 (23.09.2026): the VP9/HEVC workspace is ~29 MiB of physically
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.h b/drivers/staging/media/meson/vdec/vdec_helpers.h
+index 7fd3c8f32..c9b6a4ab0 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -82,7 +82,7 @@ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
+  */
+ int amvdec_add_ts(struct amvdec_session *sess, u64 ts,
+ 		  struct v4l2_timecode tc, u32 offset, u32 size, u32 flags);
+-void amvdec_remove_ts(struct amvdec_session *sess, u64 ts);
++void amvdec_remove_last_ts(struct amvdec_session *sess);
+ void amvdec_drop_ts(struct amvdec_session *sess);
+ 
+ /**

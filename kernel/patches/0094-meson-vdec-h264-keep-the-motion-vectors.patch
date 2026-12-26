@@ -1,0 +1,66 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0094] media: meson: vdec: h264: do not free the motion vectors too early
+
+Patch 0055 freed the buffer for the motion vectors as soon as the resolution changed inside a stream.
+The hardware still had the last vectors of the old picture to write: it does that when the next
+picture begins. They ended up in memory that belonged to somebody else by then.
+
+Most likely this is the cause of the two kernel crashes in zsmalloc during the tests. A kernel with
+page poisoning showed it at every change of the resolution, with the stack of the one who had freed
+the page, and nothing else after this patch.
+
+Keep the buffer until the next change of the resolution or the end of the session.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_h264.c b/drivers/staging/media/meson/vdec/codec_h264.c
+index a7adc07ed..eb1568f92 100644
+--- a/drivers/staging/media/meson/vdec/codec_h264.c
++++ b/drivers/staging/media/meson/vdec/codec_h264.c
+@@ -136,6 +136,11 @@ struct codec_h264 {
+ 	dma_addr_t ref_paddr;
+ 	u32	   ref_size;
+ 
++	/* h96 0094: The one before a change of the resolution */
++	void      *old_ref_vaddr;
++	dma_addr_t old_ref_paddr;
++	u32	   old_ref_size;
++
+ 	/* Buffer for parsed SEI data */
+ 	void      *sei_vaddr;
+ 	dma_addr_t sei_paddr;
+@@ -225,6 +230,10 @@ static int codec_h264_stop(struct amvdec_session *sess)
+ 		dma_free_coherent(core->dev, h264->ref_size,
+ 				  h264->ref_vaddr, h264->ref_paddr);
+ 
++	if (h264->old_ref_vaddr)
++		dma_free_coherent(core->dev, h264->old_ref_size,
++				  h264->old_ref_vaddr, h264->old_ref_paddr);
++
+ 	if (h264->sei_vaddr)
+ 		dma_free_coherent(core->dev, SIZE_SEI,
+ 				  h264->sei_vaddr, h264->sei_paddr);
+@@ -312,13 +321,18 @@ static void codec_h264_resume(struct amvdec_session *sess)
+ 	mb_total = mb_width * mb_height;
+ 
+ 	/*
+-	 * h96 0055: a resolution change inside a session comes through here again.
+-	 * The firmware waits for the new addresses now and has no use for the old
+-	 * buffer, which nobody would ever free: 4 to 12 MiB lost per change.
++	 * h96 0055, 0094: a resolution change inside a session comes through here again, and
++	 * nobody else would free the old buffer. But the hardware has not finished with it: the
++	 * last motion vectors get there only when the next picture begins. So it stays until the
++	 * next change or the end.
+ 	 */
+-	if (h264->ref_vaddr)
+-		dma_free_coherent(core->dev, h264->ref_size,
+-				  h264->ref_vaddr, h264->ref_paddr);
++	if (h264->old_ref_vaddr)
++		dma_free_coherent(core->dev, h264->old_ref_size,
++				  h264->old_ref_vaddr, h264->old_ref_paddr);
++
++	h264->old_ref_vaddr = h264->ref_vaddr;
++	h264->old_ref_paddr = h264->ref_paddr;
++	h264->old_ref_size = h264->ref_size;
+ 
+ 	h264->ref_size = mb_total * MB_MV_SIZE * h264->max_refs;
+ 	h264->ref_vaddr = dma_alloc_coherent(core->dev, h264->ref_size,

@@ -1,0 +1,83 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0067] panfrost: never power off the GPU of GXM
+
+At every start after a restart the kernel log showed GPU faults at random addresses, often "error
+powering up gpu shader" and "tiler", and sometimes an MMU that stayed busy for good ("AS_ACTIVE
+bit stuck"). Then the first program that used the GPU waited for seconds.
+
+The reason is the power-off: panfrost switches the cores of an idle GPU off, the first time while
+it is still being set up. On this SoC the GPU comes back from the first one with random contents.
+Neither the reset sequence of the vendor's driver nor a power override before the first reset
+helped. So the cores stay on. How much power that costs was not measured.
+
+Checked on the box: with it no fault at any start, without it in almost every one.
+
+---
+diff --git a/drivers/gpu/drm/panfrost/panfrost_device.h b/drivers/gpu/drm/panfrost/panfrost_device.h
+index 9a16c397a..ed7d9c54b 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_device.h
++++ b/drivers/gpu/drm/panfrost/panfrost_device.h
+@@ -57,9 +57,11 @@ enum panfrost_gpu_pm {
+ /**
+  * enum panfrost_gpu_quirks - GPU optional quirks
+  * @GPU_QUIRK_FORCE_AARCH64_PGTABLE: Use AARCH64_4K page table format
++ * @GPU_QUIRK_NO_POWER_OFF: Never power off shader cores, tiler and L2
+  */
+ enum panfrost_gpu_quirks {
+ 	GPU_QUIRK_FORCE_AARCH64_PGTABLE,
++	GPU_QUIRK_NO_POWER_OFF,
+ };
+ 
+ struct panfrost_features {
+diff --git a/drivers/gpu/drm/panfrost/panfrost_drv.c b/drivers/gpu/drm/panfrost/panfrost_drv.c
+index f83489146..b035066e1 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_drv.c
++++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
+@@ -989,12 +989,16 @@ static int panfrost_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	pm_runtime_set_active(pfdev->base.dev);
++	/*
++	 * Ahead of pm_runtime_enable(): setting the delay below already
++	 * suspends an idle device once, before autosuspend is in use.
++	 */
++	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_FORBID))
++		pm_runtime_forbid(pfdev->base.dev);
+ 	pm_runtime_mark_last_busy(pfdev->base.dev);
+ 	pm_runtime_enable(pfdev->base.dev);
+ 	pm_runtime_set_autosuspend_delay(pfdev->base.dev, 50); /* ~3 frames */
+ 	pm_runtime_use_autosuspend(pfdev->base.dev);
+-	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_FORBID))
+-		pm_runtime_forbid(pfdev->base.dev);
+ 
+ 	/*
+ 	 * Register the DRM device with the core and the connectors with
+@@ -1106,6 +1110,7 @@ static const struct panfrost_compatible amlogic_gxm_data = {
+ 	.supply_names = default_supplies,
+ 	.vendor_quirk = panfrost_gpu_amlogic_quirk,
+ 	.pm_features = BIT(GPU_PM_RT_FORBID),
++	.gpu_quirks = BIT(GPU_QUIRK_NO_POWER_OFF),
+ };
+ 
+ static const char * const mediatek_pm_domains[] = { "core0", "core1", "core2",
+diff --git a/drivers/gpu/drm/panfrost/panfrost_gpu.c b/drivers/gpu/drm/panfrost/panfrost_gpu.c
+index 7d555e63e..723838ab3 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_gpu.c
++++ b/drivers/gpu/drm/panfrost/panfrost_gpu.c
+@@ -485,6 +485,16 @@ void panfrost_gpu_power_off(struct panfrost_device *pfdev)
+ 	int ret;
+ 	u32 val;
+ 
++	/*
++	 * Amlogic GXM (Mali-T820): the first power-off after a restart does
++	 * complete, but the GPU comes back with random contents: GPU faults at
++	 * addresses outside of the memory, shader cores and tiler that do not
++	 * power up, and an MMU that stays busy. So they stay on. How much power
++	 * that costs was not measured.
++	 */
++	if (pfdev->comp->gpu_quirks & BIT(GPU_QUIRK_NO_POWER_OFF))
++		return;
++
+ 	gpu_write(pfdev, SHADER_PWROFF_LO, pfdev->features.shader_present);
+ 	ret = readl_relaxed_poll_timeout(pfdev->iomem + SHADER_PWRTRANS_LO,
+ 					 val, !val, 1, 2000);

@@ -1,0 +1,292 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0077] meson-vdec: small things
+
+- H.264: when the parameters change inside the stream and the client gives nothing back for a
+  second, because it has paused, its pictures were overwritten (0064). It is asked for new buffers
+  now;
+- time stamps that were never used are removed after a while, but were counted as waiting;
+- a buffer that comes back with other memory (V4L2_MEMORY_DMABUF) is entered into the decoder's
+  table again, for both planes;
+- numbers from the H.264 firmware are checked;
+- the third plane of YUV420M was announced twice as large as it is;
+- G12A: a clock was switched off twice when the start of the HEVC core failed.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_h264.c b/drivers/staging/media/meson/vdec/codec_h264.c
+index b235e0530..a7adc07ed 100644
+--- a/drivers/staging/media/meson/vdec/codec_h264.c
++++ b/drivers/staging/media/meson/vdec/codec_h264.c
+@@ -366,6 +366,12 @@ static void codec_h264_src_change(struct amvdec_session *sess)
+ 	mb_total = (parsed_info >> MB_TOTAL_BIT) & MB_TOTAL_MASK;
+ 	/* Number of macroblocks per line */
+ 	h264->mb_width = parsed_info & MB_WIDTH_MASK;
++	if (!h264->mb_width || mb_total < h264->mb_width) {
++		dev_err(core->dev, "h96: the firmware reports %u macroblocks, %u per line\n",
++			mb_total, h264->mb_width);
++		amvdec_abort(sess);
++		return;
++	}
+ 	/* Number of macroblock lines */
+ 	h264->mb_height = mb_total / h264->mb_width;
+ 
+@@ -431,7 +437,8 @@ static void codec_h264_frames_ready(struct amvdec_session *sess, u32 status)
+ 	int i;
+ 
+ 	error_count = amvdec_read_dos(core, AV_SCRATCH_D);
+-	num_frames = (status >> 8) & 0xff;
++	/* h96 0077: AV_SCRATCH_1 to 6, the registers behind them mean something else */
++	num_frames = min((status >> 8) & 0xff, 6U);
+ 	if (error_count) {
+ 		dev_warn(core->dev,
+ 			 "decoder error(s) happened, count %d\n", error_count);
+@@ -536,10 +543,10 @@ static irqreturn_t codec_h264_isr(struct amvdec_session *sess)
+  * chto soglasovano s recycle (shlet vb->index) i frames_ready
+  * (fw_idx_to_vb2_idx[i]=i). Pereispolzuem canvas ID slota -> bez utechki.
+  */
+-static void codec_h264_program_capture_buf(struct amvdec_session *sess,
+-					   struct vb2_buffer *vb)
++static int codec_h264_program_capture_buf(struct amvdec_session *sess,
++					  struct vb2_buffer *vb)
+ {
+-	amvdec_reprogram_canvas_slot(sess, vb, ANC0_CANVAS_ADDR);
++	return amvdec_reprogram_canvas_slot(sess, vb, ANC0_CANVAS_ADDR);
+ }
+ 
+ /* The firmware says so itself, the vendor's driver looks at the same bit */
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index 35f252818..1036879b7 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -688,6 +688,7 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
+ 	struct amvdec_session *sess = vb2_get_drv_priv(vb->vb2_queue);
+ 	struct v4l2_m2m_ctx *m2m_ctx = sess->m2m_ctx;
+ 	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
++	bool usable = true;
+ 
+ 	v4l2_m2m_buf_queue(m2m_ctx, vbuf);
+ 
+@@ -713,9 +714,14 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
+ 	if (sess->streamon_cap &&
+ 	    sess->status == STATUS_RUNNING &&
+ 	    vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+-	    vb->index < 32 && !sess->slot_real[vb->index] &&
+-	    codec_ops->program_capture_buf)
+-		codec_ops->program_capture_buf(sess, vb);
++	    vb->index < 32 && codec_ops->program_capture_buf &&
++	    /* h96 0077: or it has come back with other memory. The old one may be gone. */
++	    (!sess->slot_real[vb->index] ||
++	     sess->slot_paddr[vb->index][0] !=
++	     vb2_dma_contig_plane_dma_addr(vb, 0) ||
++	     sess->slot_paddr[vb->index][1] !=
++	     vb2_dma_contig_plane_dma_addr(vb, 1)))
++		usable = !codec_ops->program_capture_buf(sess, vb);
+ 
+ 	/*
+ 	 * h96 06.09: recycl'im CAPTURE-bufer TOL'KO posle togo, kak fw ego hotya
+@@ -726,7 +732,7 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
+ 	 */
+ 	if (sess->streamon_cap &&
+ 	    vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+-	    vb->index < 32 && sess->buf_output[vb->index] &&
++	    vb->index < 32 && sess->buf_output[vb->index] && usable &&
+ 	    vdec_codec_needs_recycle(sess))
+ 		vdec_queue_recycle(sess, vb);
+ 
+@@ -1293,7 +1299,7 @@ vdec_try_fmt_common(struct amvdec_session *sess, u32 size,
+ 			pfmt[1].sizeimage = output_size / 4;
+ 			pfmt[1].bytesperline = ALIGN(pixmp->width, 32) / 2;
+ 
+-			pfmt[2].sizeimage = output_size / 2;
++			pfmt[2].sizeimage = output_size / 4;
+ 			pfmt[2].bytesperline = ALIGN(pixmp->width, 32) / 2;
+ 			pixmp->num_planes = 3;
+ 		}
+diff --git a/drivers/staging/media/meson/vdec/vdec.h b/drivers/staging/media/meson/vdec/vdec.h
+index 98ba321f7..dc5b81103 100644
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -161,8 +161,8 @@ struct amvdec_codec_ops {
+ 	 * vb->index (identity), dma_addr validen v buf_queue. Opcionalno;
+ 	 * realizovano tolko dlya kanvas-kodekov (H264/MPEG12).
+ 	 */
+-	void (*program_capture_buf)(struct amvdec_session *sess,
+-				    struct vb2_buffer *vb);
++	int (*program_capture_buf)(struct amvdec_session *sess,
++				   struct vb2_buffer *vb);
+ 	/*
+ 	 * h96 0027 (12.09.2026): userspace vernul CAPTURE-bufer.
+ 	 *
+@@ -175,7 +175,7 @@ struct amvdec_codec_ops {
+ 	 * sess->lock -> priv->lock tot zhe, chto u
+ 	 * vdec_start_streaming() -> codec_ops->resume().
+ 	 *
+-	 * Opcionalno; realizovano tol'ko dlya VP9.
++	 * Opcionalno; realizovano dlya VP9 i HEVC.
+ 	 */
+ 	void (*capture_available)(struct amvdec_session *sess,
+ 				  struct vb2_buffer *vb);
+@@ -377,6 +377,7 @@ struct amvdec_session {
+ 	u8 slot_canvas[32][3];
+ 	u8 slot_ncanvas[32];
+ 	bool slot_real[32];
++	dma_addr_t slot_paddr[32][2];	/* h96 0077: the memory behind it */
+ 	/*
+ 	 * h96 06.09: fw hotya by raz vydal (otobrazil) etot CAPTURE-index.
+ 	 * Recycle (AV_SCRATCH_7/8) razreshon TOL'KO posle etogo (kak mainline):
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index 9329a26ee..f904b0564 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -347,6 +347,7 @@ int amvdec_set_canvases(struct amvdec_session *sess,
+ 		/* h96: po umolchaniyu slot pust/placeholder */
+ 		sess->slot_ncanvas[i] = 0;
+ 		sess->slot_real[i] = false;
++		sess->slot_paddr[i][0] = sess->slot_paddr[i][1] = 0;
+ 		if (i < 32)
+ 			sess->buf_output[i] = false;
+ 
+@@ -401,6 +402,10 @@ int amvdec_set_canvases(struct amvdec_session *sess,
+ 			sess->slot_canvas[i][c] = sess->canvas_alloc[cbase + c];
+ 		/* realnyj adres poluchil tolko bufer v slote po indeksu */
+ 		sess->slot_real[i] = (prog == vb);
++		if (prog == vb)
++			for (c = 0; c < 2; ++c)
++				sess->slot_paddr[i][c] =
++					vb2_dma_contig_plane_dma_addr(vb, c);
+ 
+ advance:
+ 		reg_num_cur++;
+@@ -461,6 +466,8 @@ int amvdec_reprogram_canvas_slot(struct amvdec_session *sess,
+ 			 (sess->slot_canvas[idx][0]));
+ 
+ 	sess->slot_real[idx] = true;
++	sess->slot_paddr[idx][0] = y;
++	sess->slot_paddr[idx][1] = vb2_dma_contig_plane_dma_addr(vb, 1);
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(amvdec_reprogram_canvas_slot);
+@@ -724,6 +731,7 @@ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
+ 	u64 timestamp = 0;
+ 	u32 vbuf_flags = 0;
+ 	unsigned long flags;
++	int expired = 0;
+ 
+ 	spin_lock_irqsave(&sess->ts_spinlock, flags);
+ 
+@@ -763,6 +771,7 @@ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
+ 			else if (tmp->used_count++ >= 32) {
+ 				list_del(&tmp->list);
+ 				kfree(tmp);
++				expired++;
+ 			}
+ 			break;
+ 		}
+@@ -775,6 +784,7 @@ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
+ 			if (tmp->used_count++ >= 32) {
+ 				list_del(&tmp->list);
+ 				kfree(tmp);
++				expired++;
+ 			}
+ 			break;
+ 		}
+@@ -799,8 +809,8 @@ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
+ 
+ 	dst_buf_done(sess, vbuf, field, timestamp, timecode, vbuf_flags);
+ 
+-	if (match)
+-		atomic_dec(&sess->esparser_queued_bufs);
++	/* h96 0077: the expired ones too, they were counted as waiting for ever */
++	atomic_sub(expired + !!match, &sess->esparser_queued_bufs);
+ }
+ EXPORT_SYMBOL_GPL(amvdec_dst_buf_done_offset);
+ 
+@@ -862,7 +872,9 @@ void amvdec_picture_begins(struct amvdec_session *sess, u32 offset)
+ 		if (!offset_reached(tmp->offset + max_t(u32, tmp->size, 1),
+ 				    offset)) {
+ 			/* the same rule as in amvdec_dst_buf_done_offset() */
+-			tmp->begun = true;
++			if (offset_reached(tmp->offset,
++					   offset + ESPARSER_MIN_PACKET_SIZE))
++				tmp->begun = true;
+ 			break;
+ 		}
+ 		if (tmp->begun)
+@@ -917,10 +929,10 @@ static unsigned int amvdec_pictures_out(struct amvdec_session *sess)
+  * h96 0064: a firmware that is told by number which buffers are free (H.264) starts from the
+  * beginning when the parameters of the stream change: every buffer is free for it, also one with
+  * a picture that the client has not looked at yet. So wait for the client as long as it gives
+- * pictures back. If it keeps one for good, the stream must not stand still for that: go on after
+- * a second without any.
++ * pictures back, that is without a word to it.
+  *
+- * Returns false when the stream is being stopped, the hardware is not to be touched then.
++ * h96 0077: returns false after a second without any. The client has paused, or it keeps a
++ * picture for good. Its pictures were overwritten then. Now it is asked for new buffers.
+  */
+ static bool amvdec_wait_for_client(struct amvdec_session *sess)
+ {
+@@ -937,7 +949,7 @@ static bool amvdec_wait_for_client(struct amvdec_session *sess)
+ 		sess->last_dst_jiffies = jiffies;
+ 		usleep_range(1000, 2000);
+ 	}
+-	return !READ_ONCE(sess->stopping);
++	return !out;
+ }
+ 
+ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+@@ -987,11 +999,12 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 	     * between a resolution change and the client's reallocation restarts
+ 	     * the stream with the new size here and the old, smaller buffers.
+ 	     */
+-	    amvdec_capture_queue_fits(sess)) {
+-		if (sess->fmt_out->codec_ops->recycle &&
+-		    !amvdec_wait_for_client(sess))
+-			return;
++	    amvdec_capture_queue_fits(sess) &&
++	    (!sess->fmt_out->codec_ops->recycle ||
++	     amvdec_wait_for_client(sess))) {
+ 		sess->fmt_out->codec_ops->resume(sess);
++		/* h96 0077: as after a round through the client */
++		sess->status = STATUS_RUNNING;
+ 		/*
+ 		 * h96 04.09.2026: geometriya NE izmenilas' i CAPTURE-ochered'
+ 		 * uzhe nastroena - tiho prodolzhaem dekod na tekh zhe buferah.
+@@ -1005,12 +1018,15 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 		 * V mainline posle resume() byl imenno return.
+ 		 */
+ 		return;
+-	} else {
+-		sess->status = STATUS_NEEDS_RESUME;
+-		sess->changed_format = 0;
+-		sess->change_seen = 0;
+ 	}
+ 
++	/* the hardware is not to be touched any more, and the client does not listen */
++	if (READ_ONCE(sess->stopping))
++		return;
++
++	sess->status = STATUS_NEEDS_RESUME;
++	sess->changed_format = 0;
++	sess->change_seen = 0;
+ 	sess->width = width;
+ 	sess->height = height;
+ 
+diff --git a/drivers/staging/media/meson/vdec/vdec_hevc.c b/drivers/staging/media/meson/vdec/vdec_hevc.c
+index c03f5cb6f..480b07fb3 100644
+--- a/drivers/staging/media/meson/vdec/vdec_hevc.c
++++ b/drivers/staging/media/meson/vdec/vdec_hevc.c
+@@ -178,12 +178,8 @@ static int __vdec_hevc_start(struct amvdec_session *sess)
+ 
+ 	clk_set_rate(core->vdec_hevc_clk, 666666666);
+ 	ret = clk_prepare_enable(core->vdec_hevc_clk);
+-	if (ret) {
+-		if (core->platform->revision == VDEC_REVISION_G12A ||
+-		    core->platform->revision == VDEC_REVISION_SM1)
+-			clk_disable_unprepare(core->vdec_hevcf_clk);
+-		return ret;
+-	}
++	if (ret)
++		return ret;	/* vdec_hevc_start() switches the other one off */
+ 
+ 	amvdec_memory_first(core, DMC_AXI4_CHAN_CTRL);
+ 	amvdec_memory_close(core, DMC_PORT_HEVC);

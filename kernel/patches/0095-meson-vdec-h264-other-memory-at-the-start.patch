@@ -1,0 +1,86 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0095] media: meson: vdec: h264: a buffer with other memory while the decoder starts
+
+When the client gives a picture buffer back with other memory than before, the hardware is told the new
+address, but only while the session is running. After a seek there is a short time in which the decoder
+has already got all its addresses and the status still says that it is starting. A buffer that came
+back in that time kept its old address, and the picture would have gone into memory that may belong to
+somebody else.
+
+Look at all buffers once more after the status has changed.
+
+Found by review, nobody has seen it happen.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index e3d3a7059..2372dbe75 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -696,6 +696,9 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
+ 	if (!sess->streamon_out)
+ 		return;
+ 
++	/* h96 0095: the buffer first, then the status; the other way round in amvdec_src_change() */
++	smp_mb();
++
+ 	/*
+ 	 * h96: bufer, vernuvshijsya POSLE resume() (seek), na moment resume v
+ 	 * ocheredi ne stoyal -> ego slot=index derzhit placeholder-kanvas.
+@@ -739,7 +742,7 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
+ 	 *
+ 	 * h96 0059: STATUS_INIT too. When the queue fits the stream from the beginning,
+ 	 * amvdec_src_change() resumes without a round through the client, and the status
+-	 * never becomes STATUS_RUNNING: a picture that waited was not continued.
++	 * changes only after that: a picture that waited was not continued.
+ 	 */
+ 	if (sess->streamon_cap &&
+ 	    (sess->status == STATUS_RUNNING || sess->status == STATUS_INIT) &&
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index 2b71d8301..d92578f8c 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -953,6 +953,34 @@ static bool amvdec_wait_for_client(struct amvdec_session *sess)
+ 	return !out;
+ }
+ 
++/*
++ * h96 0095: the decoder has its buffers and runs. If the client has given one back meanwhile with other
++ * memory than before, vdec_vb2_buf_queue() has left it alone, because the status was still
++ * STATUS_INIT, and the hardware would write to the old address.
++ */
++static void amvdec_refresh_slots(struct amvdec_session *sess)
++{
++	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
++	struct vb2_queue *q = &sess->m2m_ctx->cap_q_ctx.q;
++	unsigned int i;
++
++	if (!codec_ops->program_capture_buf)
++		return;
++
++	/* pairs with the one in vdec_vb2_buf_queue() */
++	smp_mb();
++	for (i = 0; i < min_t(unsigned int, sess->num_dst_bufs, 32); ++i) {
++		struct vb2_buffer *vb = vb2_get_buffer(q, i);
++
++		if (vb && READ_ONCE(vb->state) == VB2_BUF_STATE_ACTIVE &&
++		    vb2_plane_cookie(vb, 0) &&
++		    (!sess->slot_real[i] ||
++		     sess->slot_paddr[i][0] != vb2_dma_contig_plane_dma_addr(vb, 0) ||
++		     sess->slot_paddr[i][1] != vb2_dma_contig_plane_dma_addr(vb, 1)))
++			codec_ops->program_capture_buf(sess, vb);
++	}
++}
++
+ /*
+  * h96 0079: a video that was filmed upright may be as high as others are wide. What the decoder
+  * can hold is a number of blocks of 64x64: the motion vectors of the last pictures have their
+@@ -1022,7 +1050,8 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 	     amvdec_wait_for_client(sess))) {
+ 		sess->fmt_out->codec_ops->resume(sess);
+ 		/* h96 0077: as after a round through the client */
+-		sess->status = STATUS_RUNNING;
++		WRITE_ONCE(sess->status, STATUS_RUNNING);
++		amvdec_refresh_slots(sess);
+ 		/*
+ 		 * h96 04.09.2026: geometriya NE izmenilas' i CAPTURE-ochered'
+ 		 * uzhe nastroena - tiho prodolzhaem dekod na tekh zhe buferah.

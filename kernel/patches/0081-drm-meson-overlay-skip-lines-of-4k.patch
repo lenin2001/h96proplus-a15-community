@@ -1,0 +1,152 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0081] drm/meson: overlay: read every other line of a 4K video on a 1080p screen
+
+A 4K picture takes 1 GB/s out of the memory when it is shown 60 times per second, all lines of it,
+for half as many lines on the screen. The memory of this box gives 4.6 GB/s at most. A 4K60 video
+from YouTube wants nearly all of that for decoding, and the player showed 6 pictures per second:
+the decoder took 23 ms for each, was late, and the player threw nearly everything away.
+
+When a picture larger than 1080p is made smaller by a factor of 2 or more, read only every other
+line of the luma and let the scaler do the rest. All lines of the chroma are still read, there are
+just as many of them. The display then takes 0.5 GB/s, and the decoder needs 17 ms per picture in
+the same scene. The vendor's driver has the same means, though not for this chip: there the display
+reads the decoder's compressed pictures.
+
+Measured with the pixel probe of the VPP and pictures whose samples say which line they are: the
+picture stays where it was to within a quarter of a screen line for the luma and half a line for
+the chroma.
+
+On a 4K screen nothing changes.
+
+---
+diff --git a/drivers/gpu/drm/meson/meson_drv.h b/drivers/gpu/drm/meson/meson_drv.h
+index be4b0e4df..d403a5731 100644
+--- a/drivers/gpu/drm/meson/meson_drv.h
++++ b/drivers/gpu/drm/meson/meson_drv.h
+@@ -94,6 +94,7 @@ struct meson_drm {
+ 		bool vd1_enabled;
+ 		bool vd1_commit;
+ 		bool vd1_afbc;
++		bool vd1_skip_lines;
+ 		unsigned int vd1_planes;
+ 		uint32_t vd1_if0_gen_reg;
+ 		uint32_t vd1_if0_luma_x0;
+diff --git a/drivers/gpu/drm/meson/meson_overlay.c b/drivers/gpu/drm/meson/meson_overlay.c
+index 70fbea346..3c96b31a5 100644
+--- a/drivers/gpu/drm/meson/meson_overlay.c
++++ b/drivers/gpu/drm/meson/meson_overlay.c
+@@ -233,6 +233,19 @@ static void meson_overlay_get_vertical_phase(unsigned int ratio_y, int *phase,
+ 	*repeat = skip_tab[repeat_skip];
+ }
+ 
++/*
++ * h96 0081: a 4K picture on a 1080p screen takes 1 GB/s out of the memory at 60 pictures per second,
++ * every line of it, for half as many lines on the screen. That is more than the decoder can spare.
++ * So read every other line only, and let the scaler do the rest. The vendor's driver has the same
++ * means ("skip lines for memory bandwidth"), but not for this chip: there the display reads the
++ * decoder's compressed pictures.
++ */
++static bool meson_overlay_skip_lines(unsigned int w_in, unsigned int h_in,
++				     unsigned int ratio_y)
++{
++	return w_in * h_in > 1920 * 1088 && ratio_y >= (2 << 18);
++}
++
+ static void meson_overlay_setup_scaler_params(struct meson_drm *priv,
+ 					      struct drm_plane *plane,
+ 					      bool interlace_mode)
+@@ -254,6 +267,7 @@ static void meson_overlay_setup_scaler_params(struct meson_drm *priv,
+ 	int afbc_top_src, afbc_bottom_src;
+ 	int afbc_top, afbc_bottom;
+ 	int temp, start, end;
++	unsigned int step;
+ 
+ 	if (!crtc_state) {
+ 		DRM_ERROR("Invalid crtc_state\n");
+@@ -288,8 +302,12 @@ static void meson_overlay_setup_scaler_params(struct meson_drm *priv,
+ 
+ 	DRM_DEBUG("ratio x 0x%x y 0x%x\n", ratio_x, ratio_y);
+ 
+-	meson_overlay_get_vertical_phase(ratio_y, &vphase, &vphase_repeat_skip,
+-					 interlace_mode);
++	priv->viu.vd1_skip_lines = !interlace_mode && !priv->viu.vd1_afbc &&
++				   meson_overlay_skip_lines(w_in, h_in, ratio_y);
++	step = priv->viu.vd1_skip_lines ? 2 : 1;
++
++	meson_overlay_get_vertical_phase(ratio_y / step, &vphase,
++					 &vphase_repeat_skip, interlace_mode);
+ 
+ 	DRM_DEBUG("vphase 0x%x skip %d\n", vphase, vphase_repeat_skip);
+ 
+@@ -397,7 +415,7 @@ static void meson_overlay_setup_scaler_params(struct meson_drm *priv,
+ 
+ 	DRM_DEBUG("afbc left %d right %d\n", afbc_left, afbc_right);
+ 
+-	priv->viu.vpp_vsc_start_phase_step = ratio_y << 6;
++	priv->viu.vpp_vsc_start_phase_step = (ratio_y / step) << 6;
+ 
+ 	priv->viu.vpp_vsc_ini_phase = vphase << 8;
+ 	priv->viu.vpp_vsc_phase_ctrl = (1 << 13) | (4 << 8) |
+@@ -447,7 +465,7 @@ static void meson_overlay_setup_scaler_params(struct meson_drm *priv,
+ 	priv->viu.vd1_if0_chroma_y0 = VD_Y_START(vd_start_lines >> 1) |
+ 				      VD_Y_END(vd_end_lines >> 1);
+ 
+-	priv->viu.vpp_pic_in_height = h_in;
++	priv->viu.vpp_pic_in_height = h_in / step;
+ 
+ 	priv->viu.vpp_postblend_vd1_h_start_end = VD_H_START(hsc_startp) |
+ 						  VD_H_END(hsc_endp);
+@@ -478,7 +496,7 @@ static void meson_overlay_setup_scaler_params(struct meson_drm *priv,
+ 				VD_REGION13_END(vsc_endp - vsc_startp) |
+ 				VD_REGION24_START(vsc_endp - vsc_startp);
+ 	priv->viu.vpp_vsc_region4_endp = vsc_endp - vsc_startp;
+-	priv->viu.vpp_vsc_start_phase_step = ratio_y << 6;
++	priv->viu.vpp_vsc_start_phase_step = (ratio_y / step) << 6;
+ }
+ 
+ static void meson_overlay_atomic_update(struct drm_plane *plane,
+@@ -491,7 +509,7 @@ static void meson_overlay_atomic_update(struct drm_plane *plane,
+ 	struct meson_drm *priv = meson_overlay->priv;
+ 	struct drm_gem_dma_object *gem;
+ 	unsigned long flags;
+-	bool interlace_mode;
++	bool interlace_mode, all_chroma;
+ 
+ 	DRM_DEBUG_DRIVER("\n");
+ 
+@@ -563,8 +581,15 @@ static void meson_overlay_atomic_update(struct drm_plane *plane,
+ 	meson_overlay_setup_scaler_params(priv, plane, interlace_mode);
+ 
+ 	priv->viu.vd1_if0_repeat_loop = 0;
+-	priv->viu.vd1_if0_luma0_rpt_pat = interlace_mode ? 8 : 0;
+-	priv->viu.vd1_if0_chroma0_rpt_pat = interlace_mode ? 8 : 0;
++	/*
++	 * h96 0081: 4:2:0 has a chroma line for every second luma line, so just as many as are read
++	 * then: skip none of them. It costs nothing, otherwise each would be read twice.
++	 */
++	all_chroma = priv->viu.vd1_skip_lines && fb->format->vsub == 2;
++	priv->viu.vd1_if0_luma0_rpt_pat =
++		interlace_mode || priv->viu.vd1_skip_lines ? 8 : 0;
++	priv->viu.vd1_if0_chroma0_rpt_pat =
++		interlace_mode || (priv->viu.vd1_skip_lines && !all_chroma) ? 8 : 0;
+ 	priv->viu.vd1_range_map_y = 0;
+ 	priv->viu.vd1_range_map_cb = 0;
+ 	priv->viu.vd1_range_map_cr = 0;
+@@ -604,7 +629,7 @@ static void meson_overlay_atomic_update(struct drm_plane *plane,
+ 					     VD_HORZ_FMT_EN |
+ 					     VD_VERT_RPT_LINE0 |
+ 					     VD_VERT_INITIAL_PHASE(12) |
+-					     VD_VERT_PHASE_STEP(8) | /* /4 */
++					     VD_VERT_PHASE_STEP(all_chroma ? 16 : 8) | /* /4 */
+ 					     VD_VERT_FMT_EN;
+ 		break;
+ 	case DRM_FORMAT_YUV444:
+@@ -633,7 +658,7 @@ static void meson_overlay_atomic_update(struct drm_plane *plane,
+ 					VD_HORZ_FMT_EN |
+ 					VD_VERT_RPT_LINE0 |
+ 					VD_VERT_INITIAL_PHASE(12) |
+-					VD_VERT_PHASE_STEP(8) | /* /4 */
++					VD_VERT_PHASE_STEP(all_chroma ? 16 : 8) | /* /4 */
+ 					VD_VERT_FMT_EN;
+ 			break;
+ 		case DRM_FORMAT_YUV411:

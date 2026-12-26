@@ -1,0 +1,176 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0063] meson-vdec: serve the decoders before the CPU
+
+The memory controller serves its ports by priority, and the decoders had none.
+
+H.264 (VDEC_1): when others keep the memory busy, a picture goes wrong from some macroblock on.
+Everything that moves is smeared until the next key frame, and the firmware reports no error. One
+CPU thread that fills memory is enough, at any clock rate of the decoder and with every published
+firmware.
+
+HEVC and VP9 (VDEC_HEVC) stay correct, but 4K falls below 60 pictures per second.
+
+The vendor's driver makes VDEC_1 "urgent", on GXBB only. On GXM that is not enough, "super urgent"
+is. The display gets the same priority: behind the decoder its own buffer runs empty at 4K60.
+
+Checked on the box on 25.12.2026 with one to four threads filling memory: H.264 wrong in most
+runs without the patch, exact in 30 of 30 with it.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index 840f10cc5..5d8a4514a 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -1606,6 +1606,11 @@ static int vdec_probe(struct platform_device *pdev)
+ 
+ 	of_id = of_match_node(vdec_dt_match, dev->of_node);
+ 	core->platform = of_id->data;
++	if (core->platform->dmc) {
++		core->dmc = devm_ioremap(dev, core->platform->dmc, DMC_SIZE);
++		if (!core->dmc)
++			return -ENOMEM;
++	}
+ 
+ 	if (core->platform->revision == VDEC_REVISION_G12A ||
+ 	    core->platform->revision == VDEC_REVISION_SM1) {
+diff --git a/drivers/staging/media/meson/vdec/vdec.h b/drivers/staging/media/meson/vdec/vdec.h
+index eed48734c..d03ffa848 100644
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -55,6 +55,7 @@ struct amvdec_session;
+  *
+  * @dos_base: DOS memory base address
+  * @esparser_base: PARSER memory base address
++ * @dmc: control registers of the memory controller, or NULL
+  * @regmap_ao: regmap for the AO bus
+  * @dev: core device
+  * @dev_dec: decoder device
+@@ -81,6 +82,7 @@ struct amvdec_core {
+ 	spinlock_t ws_lock;
+ 	void __iomem *dos_base;
+ 	void __iomem *esparser_base;
++	void __iomem *dmc;
+ 	struct regmap *regmap_ao;
+ 
+ 	struct device *dev;
+diff --git a/drivers/staging/media/meson/vdec/vdec_1.c b/drivers/staging/media/meson/vdec/vdec_1.c
+index c60e2cabf..47758f1ce 100644
+--- a/drivers/staging/media/meson/vdec/vdec_1.c
++++ b/drivers/staging/media/meson/vdec/vdec_1.c
+@@ -197,6 +197,8 @@ static int vdec_1_start(struct amvdec_session *sess)
+ 	if (ret)
+ 		return ret;
+ 
++	amvdec_memory_first(core, DMC_AM5_CHAN_CTRL);
++
+ 	/* Enable power for VDEC_1 */
+ 	if (core->platform->revision == VDEC_REVISION_SM1) {
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index 0d4f78876..638c96ce5 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/gcd.h>
++#include <linux/io.h>
+ #include <media/v4l2-mem2mem.h>
+ #include <media/v4l2-event.h>
+ #include <media/videobuf2-dma-contig.h>
+@@ -967,6 +968,34 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ }
+ EXPORT_SYMBOL_GPL(amvdec_src_change);
+ 
++/*
++ * h96 0063: the decoders wait for memory like everybody else, and that has two effects.
++ *
++ * H.264 (VDEC_1): when others keep the memory busy, a picture goes wrong from some macroblock
++ * on: everything that moves is smeared until the next key frame, and the firmware reports no
++ * error. One CPU thread that fills memory is enough, at any clock rate and with every
++ * published firmware.
++ *
++ * HEVC and VP9 (VDEC_HEVC) stay correct, but 4K falls below 60 pictures per second.
++ *
++ * The vendor driver makes VDEC_1 "urgent" (bit 17), on GXBB only. On GXM that is not enough.
++ * The display gets the same priority: behind the decoder its buffer runs empty at 4K60.
++ */
++#define DMC_CHAN_SUPER_URGENT	BIT(18)
++
++void amvdec_memory_first(struct amvdec_core *core, u32 port)
++{
++	const u32 ports[] = { DMC_AM0_CHAN_CTRL, DMC_AM1_CHAN_CTRL, DMC_AM2_CHAN_CTRL, port };
++	int i;
++
++	if (!core->dmc)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(ports); i++)
++		writel(readl(core->dmc + ports[i]) | DMC_CHAN_SUPER_URGENT, core->dmc + ports[i]);
++}
++EXPORT_SYMBOL_GPL(amvdec_memory_first);
++
+ void amvdec_abort(struct amvdec_session *sess)
+ {
+ 	dev_info(sess->core->dev, "Aborting decoding session!\n");
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.h b/drivers/staging/media/meson/vdec/vdec_helpers.h
+index c8dc3f3fa..b7d415893 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -126,4 +126,19 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+  * @sess: current session
+  */
+ void amvdec_abort(struct amvdec_session *sess);
++
++/* h96 0063: control registers of the ports of the memory controller */
++#define DMC_AM0_CHAN_CTRL	0x180	/* display */
++#define DMC_AM1_CHAN_CTRL	0x1a8	/* display */
++#define DMC_AM2_CHAN_CTRL	0x1d0	/* display */
++#define DMC_AM5_CHAN_CTRL	0x248	/* VDEC_1 */
++#define DMC_AXI4_CHAN_CTRL	0x360	/* VDEC_HEVC */
++#define DMC_SIZE		0x400
++
++/**
++ * amvdec_memory_first() - serve a decoder before the CPU and the GPU
++ *
++ * @port: control register of its port
++ */
++void amvdec_memory_first(struct amvdec_core *core, u32 port);
+ #endif
+diff --git a/drivers/staging/media/meson/vdec/vdec_hevc.c b/drivers/staging/media/meson/vdec/vdec_hevc.c
+index b9fac5b57..55315f1c7 100644
+--- a/drivers/staging/media/meson/vdec/vdec_hevc.c
++++ b/drivers/staging/media/meson/vdec/vdec_hevc.c
+@@ -182,6 +182,8 @@ static int __vdec_hevc_start(struct amvdec_session *sess)
+ 		return ret;
+ 	}
+ 
++	amvdec_memory_first(core, DMC_AXI4_CHAN_CTRL);
++
+ 	if (core->platform->revision == VDEC_REVISION_SM1) {
+ 		regmap_update_bits(core->regmap_ao, AO_RTI_GEN_PWR_SLEEP0,
+ 				   GEN_PWR_VDEC_HEVC_SM1, 0);
+diff --git a/drivers/staging/media/meson/vdec/vdec_platform.c b/drivers/staging/media/meson/vdec/vdec_platform.c
+index a8d881eea..429d4f202 100644
+--- a/drivers/staging/media/meson/vdec/vdec_platform.c
++++ b/drivers/staging/media/meson/vdec/vdec_platform.c
+@@ -348,6 +348,7 @@ const struct vdec_platform vdec_platform_gxm = {
+ 	.formats = vdec_formats_gxm,
+ 	.num_formats = ARRAY_SIZE(vdec_formats_gxm),
+ 	.revision = VDEC_REVISION_GXM,
++	.dmc = 0xc8838000,
+ };
+ 
+ const struct vdec_platform vdec_platform_g12a = {
+diff --git a/drivers/staging/media/meson/vdec/vdec_platform.h b/drivers/staging/media/meson/vdec/vdec_platform.h
+index 88ca4a9db..13ee39e40 100644
+--- a/drivers/staging/media/meson/vdec/vdec_platform.h
++++ b/drivers/staging/media/meson/vdec/vdec_platform.h
+@@ -24,6 +24,7 @@ struct vdec_platform {
+ 	const struct amvdec_format *formats;
+ 	const u32 num_formats;
+ 	enum vdec_revision revision;
++	phys_addr_t dmc;	/* h96 0063: registers of the memory controller, 0: not used */
+ };
+ 
+ extern const struct vdec_platform vdec_platform_gxbb;

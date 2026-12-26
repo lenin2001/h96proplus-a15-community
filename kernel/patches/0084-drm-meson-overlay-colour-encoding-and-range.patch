@@ -1,0 +1,277 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0084] drm/meson: overlay: videos with BT.601 colours or full range
+
+The screen gets Y'CbCr as BT.709 has it, with black at 16 and white at 235. The video plane sent every
+video there as it is. That is right for most of them, but not for those in SD resolution, which have
+the older BT.601: red came out a little orange, green too dark. Nor for the full range that some
+phones record with: their dark parts were black and the bright ones white.
+
+Tell userspace with the properties COLOR_ENCODING and COLOR_RANGE that both are known, and set the
+matrix that the VPP has for the video plane. The composer of Android uses these properties if they
+are there. Without them, or for BT.709 with limited range, nothing changes.
+
+---
+diff --git a/drivers/gpu/drm/meson/meson_crtc.c b/drivers/gpu/drm/meson/meson_crtc.c
+index d70616da8..696ed2a99 100644
+--- a/drivers/gpu/drm/meson/meson_crtc.c
++++ b/drivers/gpu/drm/meson/meson_crtc.c
+@@ -390,6 +390,12 @@ void meson_crtc_irq(struct meson_drm *priv)
+ 
+ 	/* Update the VD1 registers */
+ 	if (priv->viu.vd1_enabled && priv->viu.vd1_commit) {
++		if (priv->viu.vd1_matrix != priv->viu.vd1_matrix_set) {
++			meson_vpp_set_matrix(priv, MESON_VPP_MATRIX_VD1,
++					     priv->viu.vd1_matrix);
++			priv->viu.vd1_matrix_set = priv->viu.vd1_matrix;
++		}
++
+ 
+ 		if (priv->viu.vd1_afbc) {
+ 			writel_relaxed(priv->viu.vd1_afbc_head_addr,
+diff --git a/drivers/gpu/drm/meson/meson_drv.h b/drivers/gpu/drm/meson/meson_drv.h
+index d403a5731..d03c434ff 100644
+--- a/drivers/gpu/drm/meson/meson_drv.h
++++ b/drivers/gpu/drm/meson/meson_drv.h
+@@ -31,6 +31,8 @@ enum {
+ 	MESON_ENC_LAST,
+ };
+ 
++struct meson_vpp_matrix;
++
+ struct meson_drm_match_data {
+ 	enum vpu_compatible compat;
+ 	struct meson_afbcd_ops *afbcd_ops;
+@@ -95,6 +97,8 @@ struct meson_drm {
+ 		bool vd1_commit;
+ 		bool vd1_afbc;
+ 		bool vd1_skip_lines;
++		const struct meson_vpp_matrix *vd1_matrix;	/* the picture needs this one */
++		const struct meson_vpp_matrix *vd1_matrix_set;	/* the VPP has this one */
+ 		unsigned int vd1_planes;
+ 		uint32_t vd1_if0_gen_reg;
+ 		uint32_t vd1_if0_luma_x0;
+diff --git a/drivers/gpu/drm/meson/meson_overlay.c b/drivers/gpu/drm/meson/meson_overlay.c
+index 3c96b31a5..577bfebb4 100644
+--- a/drivers/gpu/drm/meson/meson_overlay.c
++++ b/drivers/gpu/drm/meson/meson_overlay.c
+@@ -10,6 +10,7 @@
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_blend.h>
++#include <drm/drm_color_mgmt.h>
+ #include <drm/drm_device.h>
+ #include <drm/drm_fb_dma_helper.h>
+ #include <drm/drm_fourcc.h>
+@@ -499,6 +500,42 @@ static void meson_overlay_setup_scaler_params(struct meson_drm *priv,
+ 	priv->viu.vpp_vsc_start_phase_step = (ratio_y / step) << 6;
+ }
+ 
++/*
++ * h96 0084: the screen gets Y'CbCr as BT.709 has it, with black at 16 and white at 235. All videos were
++ * sent there as they are. For most of them that is right, but not for those in SD resolution, which
++ * have the older BT.601: red came out a little orange, green too dark. Nor for the full range that some
++ * phones record with: their dark parts were black, the bright ones white.
++ */
++#define FROM_LIMITED	{ -64, -512, -512 }
++#define FROM_FULL	{ 0, -512, -512 }
++#define TO_LIMITED	{ 64, 512, 512 }
++
++static const struct meson_vpp_matrix bt601_to_bt709 = {
++	FROM_LIMITED, { 1024, -118, -213, 0, 1043, 117, 0, 77, 1050 }, TO_LIMITED
++};
++
++static const struct meson_vpp_matrix bt601_full_to_bt709 = {
++	FROM_FULL, { 879, -104, -187, 0, 916, 103, 0, 68, 922 }, TO_LIMITED
++};
++
++static const struct meson_vpp_matrix full_to_limited = {
++	FROM_FULL, { 879, 0, 0, 0, 900, 0, 0, 0, 900 }, TO_LIMITED
++};
++
++static const struct meson_vpp_matrix *
++meson_overlay_get_matrix(const struct drm_plane_state *state)
++{
++	const bool full = state->color_range == DRM_COLOR_YCBCR_FULL_RANGE;
++
++	if (!state->plane->color_encoding_property)
++		return NULL;
++
++	if (state->color_encoding == DRM_COLOR_YCBCR_BT601)
++		return full ? &bt601_full_to_bt709 : &bt601_to_bt709;
++
++	return full ? &full_to_limited : NULL;
++}
++
+ static void meson_overlay_atomic_update(struct drm_plane *plane,
+ 					struct drm_atomic_state *state)
+ {
+@@ -577,6 +614,8 @@ static void meson_overlay_atomic_update(struct drm_plane *plane,
+ 					    VD_ENABLE;
+ 	}
+ 
++	priv->viu.vd1_matrix = meson_overlay_get_matrix(new_state);
++
+ 	/* Setup scaler params */
+ 	meson_overlay_setup_scaler_params(priv, plane, interlace_mode);
+ 
+@@ -896,6 +935,16 @@ int meson_overlay_create(struct meson_drm *priv)
+ 	/* For now, VD Overlay plane is always on the back */
+ 	drm_plane_create_zpos_immutable_property(plane, 0);
+ 
++	/* h96 0084: without them everything is taken as BT.709, limited range, as before */
++	if (!meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A))
++		drm_plane_create_color_properties(plane,
++						  BIT(DRM_COLOR_YCBCR_BT601) |
++						  BIT(DRM_COLOR_YCBCR_BT709),
++						  BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) |
++						  BIT(DRM_COLOR_YCBCR_FULL_RANGE),
++						  DRM_COLOR_YCBCR_BT709,
++						  DRM_COLOR_YCBCR_LIMITED_RANGE);
++
+ 	priv->overlay_plane = plane;
+ 
+ 	DRM_DEBUG_DRIVER("\n");
+diff --git a/drivers/gpu/drm/meson/meson_registers.h b/drivers/gpu/drm/meson/meson_registers.h
+index 3d73d00a1..5e40106ed 100644
+--- a/drivers/gpu/drm/meson/meson_registers.h
++++ b/drivers/gpu/drm/meson/meson_registers.h
+@@ -492,6 +492,10 @@
+ #define VPP_MATRIX_HL_COLOR 0x1d5d
+ #define VPP_MATRIX_PROBE_POS 0x1d5e
+ #define VPP_MATRIX_CTRL 0x1d5f
++#define		VPP_MATRIX_POST_ENABLE		BIT(0)
++#define		VPP_MATRIX_VD1_ENABLE		BIT(5)
++#define		VPP_MATRIX_OUT_ENABLE		BIT(6)
++#define		VPP_MATRIX_SELECT		GENMASK(10, 8)
+ #define VPP_MATRIX_COEF00_01 0x1d60
+ #define VPP_MATRIX_COEF02_10 0x1d61
+ #define VPP_MATRIX_COEF11_12 0x1d62
+@@ -501,6 +505,9 @@
+ #define VPP_MATRIX_OFFSET2 0x1d66
+ #define VPP_MATRIX_PRE_OFFSET0_1 0x1d67
+ #define VPP_MATRIX_PRE_OFFSET2 0x1d68
++#define VPP_XVYCC_MISC 0x1dcf
++#define		VPP_XVYCC_VD1_MATRIX_LATCH	BIT(9)
++#define VPP_MATRIX_CLIP 0x1dde
+ #define VPP_DUMMY_DATA1 0x1d69
+ #define VPP_GAINOFF_CTRL0 0x1d6a
+ #define VPP_GAINOFF_CTRL1 0x1d6b
+diff --git a/drivers/gpu/drm/meson/meson_viu.c b/drivers/gpu/drm/meson/meson_viu.c
+index cd399b0b7..52c21e76b 100644
+--- a/drivers/gpu/drm/meson/meson_viu.c
++++ b/drivers/gpu/drm/meson/meson_viu.c
+@@ -14,6 +14,7 @@
+ #include "meson_drv.h"
+ #include "meson_viu.h"
+ #include "meson_registers.h"
++#include "meson_vpp.h"
+ 
+ /**
+  * DOC: Video Input Unit
+@@ -503,4 +504,9 @@ void meson_viu_init(struct meson_drm *priv)
+ 	priv->viu.osd1_enabled = false;
+ 	priv->viu.osd1_commit = false;
+ 	priv->viu.osd1_interlace = false;
++
++	/* h96 0084: after a sleep this is no longer so, the next video sets it again */
++	if (priv->viu.vd1_matrix_set)
++		meson_vpp_set_matrix(priv, MESON_VPP_MATRIX_VD1, NULL);
++	priv->viu.vd1_matrix_set = NULL;
+ }
+diff --git a/drivers/gpu/drm/meson/meson_vpp.c b/drivers/gpu/drm/meson/meson_vpp.c
+index 5df1957c8..d7d1c54fa 100644
+--- a/drivers/gpu/drm/meson/meson_vpp.c
++++ b/drivers/gpu/drm/meson/meson_vpp.c
+@@ -6,6 +6,7 @@
+  * Copyright (C) 2014 Endless Mobile
+  */
+ 
++#include <linux/bitfield.h>
+ #include <linux/export.h>
+ 
+ #include "meson_drv.h"
+@@ -88,6 +89,51 @@ static void meson_vpp_write_vd_scaling_filter_coefs(struct meson_drm *priv,
+ 				priv->io_base + _REG(VPP_SCALE_COEF));
+ }
+ 
++/*
++ * h96 0084: the VPP has several matrices behind the same registers, VPP_MATRIX_CTRL says which one is
++ * written. Without a matrix the samples pass as they are. G12A has other registers.
++ */
++void meson_vpp_set_matrix(struct meson_drm *priv, enum meson_vpp_matrix_sel sel,
++			  const struct meson_vpp_matrix *m)
++{
++	const u32 enable = VPP_MATRIX_VD1_ENABLE;
++	const s16 *c;
++
++	if (!m) {
++		writel_bits_relaxed(enable, 0, priv->io_base + _REG(VPP_MATRIX_CTRL));
++		return;
++	}
++
++	/* Takes effect at once and not one picture later: this runs in the vertical blank */
++	writel_bits_relaxed(VPP_XVYCC_VD1_MATRIX_LATCH, 0,
++			    priv->io_base + _REG(VPP_XVYCC_MISC));
++	writel_bits_relaxed(VPP_MATRIX_SELECT, FIELD_PREP(VPP_MATRIX_SELECT, sel),
++			    priv->io_base + _REG(VPP_MATRIX_CTRL));
++
++	c = m->pre;
++	writel_relaxed((c[0] & 0xfff) << 16 | (c[1] & 0xfff),
++		       priv->io_base + _REG(VPP_MATRIX_PRE_OFFSET0_1));
++	writel_relaxed(c[2] & 0xfff, priv->io_base + _REG(VPP_MATRIX_PRE_OFFSET2));
++	c = m->coef;
++	writel_relaxed((c[0] & 0x1fff) << 16 | (c[1] & 0x1fff),
++		       priv->io_base + _REG(VPP_MATRIX_COEF00_01));
++	writel_relaxed((c[2] & 0x1fff) << 16 | (c[3] & 0x1fff),
++		       priv->io_base + _REG(VPP_MATRIX_COEF02_10));
++	writel_relaxed((c[4] & 0x1fff) << 16 | (c[5] & 0x1fff),
++		       priv->io_base + _REG(VPP_MATRIX_COEF11_12));
++	writel_relaxed((c[6] & 0x1fff) << 16 | (c[7] & 0x1fff),
++		       priv->io_base + _REG(VPP_MATRIX_COEF20_21));
++	writel_relaxed(c[8] & 0x1fff, priv->io_base + _REG(VPP_MATRIX_COEF22));
++	c = m->post;
++	writel_relaxed((c[0] & 0xfff) << 16 | (c[1] & 0xfff),
++		       priv->io_base + _REG(VPP_MATRIX_OFFSET0_1));
++	writel_relaxed(c[2] & 0xfff, priv->io_base + _REG(VPP_MATRIX_OFFSET2));
++	/* No shift and no rounding mode of its own */
++	writel_bits_relaxed(GENMASK(7, 3), 0, priv->io_base + _REG(VPP_MATRIX_CLIP));
++
++	writel_bits_relaxed(enable, enable, priv->io_base + _REG(VPP_MATRIX_CTRL));
++}
++
+ void meson_vpp_init(struct meson_drm *priv)
+ {
+ 	/* set dummy data default YUV black */
+diff --git a/drivers/gpu/drm/meson/meson_vpp.h b/drivers/gpu/drm/meson/meson_vpp.h
+index b790042a1..8c5d47367 100644
+--- a/drivers/gpu/drm/meson/meson_vpp.h
++++ b/drivers/gpu/drm/meson/meson_vpp.h
+@@ -14,6 +14,18 @@ struct meson_drm;
+ 
+ /* Mux VIU/VPP to ENCL */
+ #define MESON_VIU_VPP_MUX_ENCL	0x0
++/* h96 0084: 1024 is 1.0, the offsets are those of samples with 10 bits */
++struct meson_vpp_matrix {
++	s16 pre[3];
++	s16 coef[9];
++	s16 post[3];
++};
++
++/* Which one of the matrices behind VPP_MATRIX_*, up to GXM */
++enum meson_vpp_matrix_sel {
++	MESON_VPP_MATRIX_VD1 = 1,	/* the video plane, before the blender */
++};
++
+ /* Mux VIU/VPP to ENCI */
+ #define MESON_VIU_VPP_MUX_ENCI	0x5
+ /* Mux VIU/VPP to ENCP */
+@@ -25,6 +37,9 @@ void meson_vpp_setup_interlace_vscaler_osd1(struct meson_drm *priv,
+ 					    struct drm_rect *input);
+ void meson_vpp_disable_interlace_vscaler_osd1(struct meson_drm *priv);
+ 
++void meson_vpp_set_matrix(struct meson_drm *priv, enum meson_vpp_matrix_sel sel,
++			  const struct meson_vpp_matrix *m);
++
+ void meson_vpp_init(struct meson_drm *priv);
+ 
+ #endif /* __MESON_VPP_H */

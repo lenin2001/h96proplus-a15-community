@@ -1,0 +1,77 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0079] meson-vdec: videos that were filmed upright
+
+The decoder took pictures up to 3840x2160, but not 2160x3840 or 1440x2560: too high. What the
+hardware needs memory for is the number of blocks, and that is the same. Now the height may be as
+large as the width, as long as there are not more blocks of 64x64 than in 3840x2160.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index 1036879b7..16e8fc1a6 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -1271,7 +1271,8 @@ vdec_try_fmt_common(struct amvdec_session *sess, u32 size,
+ 	}
+ 
+ 	pixmp->width  = clamp(pixmp->width,  (u32)VDEC_MIN_SIZE, fmt_out->max_width);
+-	pixmp->height = clamp(pixmp->height, (u32)VDEC_MIN_SIZE, fmt_out->max_height);
++	pixmp->height = clamp(pixmp->height, (u32)VDEC_MIN_SIZE,
++			      amvdec_max_height(fmt_out, pixmp->width));
+ 	output_size = get_output_size(pixmp->width, pixmp->height);
+ 
+ 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index f904b0564..ba7f60dc8 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -952,6 +952,24 @@ static bool amvdec_wait_for_client(struct amvdec_session *sess)
+ 	return !out;
+ }
+ 
++/*
++ * h96 0079: a video that was filmed upright may be as high as others are wide. What the decoder
++ * can hold is a number of blocks of 64x64: the motion vectors of the last pictures have their
++ * place in the workspace.
++ */
++u32 amvdec_max_height(const struct amvdec_format *fmt, u32 width)
++{
++	u32 blocks = DIV_ROUND_UP(fmt->max_width, 64) *
++		     DIV_ROUND_UP(fmt->max_height, 64);
++
++	if (!width || width > fmt->max_width)
++		return 0;
++
++	return min(max(fmt->max_width, fmt->max_height),
++		   blocks / DIV_ROUND_UP(width, 64) * 64);
++}
++EXPORT_SYMBOL_GPL(amvdec_max_height);
++
+ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 		       u32 height, u32 dpb_size, u32 bitdepth)
+ {
+@@ -963,8 +981,7 @@ void amvdec_src_change(struct amvdec_session *sess, u32 width,
+ 	 * h96 0049: TRY_FMT would clamp the format to these limits, not the hardware
+ 	 * its pictures.
+ 	 */
+-	if (width > sess->fmt_out->max_width ||
+-	    height > sess->fmt_out->max_height) {
++	if (height > amvdec_max_height(sess->fmt_out, width)) {
+ 		dev_err(sess->core->dev,
+ 			"h96: the stream is %ux%u, more than the supported %ux%u\n",
+ 			width, height, sess->fmt_out->max_width,
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.h b/drivers/staging/media/meson/vdec/vdec_helpers.h
+index c9b6a4ab0..e932148e3 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -164,4 +164,11 @@ void amvdec_memory_close(struct amvdec_core *core, u32 port);
+  * @port: bit of its port
+  */
+ void amvdec_memory_open(struct amvdec_core *core, u32 port);
++/**
++ * amvdec_max_height() - How high may a picture of this width be?
++ *
++ * @fmt: the coded format
++ * @width: width of the picture
++ */
++u32 amvdec_max_height(const struct amvdec_format *fmt, u32 width);
+ #endif

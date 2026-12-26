@@ -1,0 +1,355 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0073] meson-vdec: vp9: show existing frames, error resilient mode
+
+- A packet may hold no picture, only the number of a reference that is to be shown now. libvpx
+  hides several pictures of a group and shows them that way when their time has come
+  (-auto-alt-ref 2 to 6). The driver decoded such a packet as if it were a picture: garbage on
+  the screen, and wrong references for everything behind it;
+- in error resilient mode, which live streams use, the motion vectors of the previous picture must
+  not be used for prediction. They were;
+- hidden pictures that nothing refers to any more kept their buffers until the next hidden one;
+- numbers that come from the firmware are checked before they are used as an index.
+
+Checked on the box, every picture compared with ffmpeg's: a clip with 91 such packets had 190 wrong
+pictures of 200 before, one in error resilient mode 57 of 62. Both are exact now, like six others
+with tiles, segmentation, lossless coding and parallel mode.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc_common.c b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+index 6fa60d86e..6c41a22a1 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.c
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.c
+@@ -399,6 +399,8 @@ struct vb2_v4l2_buffer *codec_hevc_get_buf(struct amvdec_session *sess,
+ 	unsigned int i, n = v4l2_m2m_num_dst_bufs_ready(sess->m2m_ctx);
+ 	struct vb2_v4l2_buffer *vbuf;
+ 
++	comm->bufs_refused = 0;
++
+ 	/* Once around the queue: what cannot be used now goes back to its end */
+ 	while (n-- && (vbuf = v4l2_m2m_dst_buf_remove(sess->m2m_ctx))) {
+ 		struct vb2_buffer *vb = &vbuf->vb2_buf;
+@@ -407,6 +409,7 @@ struct vb2_v4l2_buffer *codec_hevc_get_buf(struct amvdec_session *sess,
+ 
+ 		if (codec_hevc_buf_in_use(comm, vb)) {
+ 			v4l2_m2m_buf_queue(sess->m2m_ctx, vbuf);
++			comm->bufs_refused++;
+ 			continue;
+ 		}
+ 
+diff --git a/drivers/staging/media/meson/vdec/codec_hevc_common.h b/drivers/staging/media/meson/vdec/codec_hevc_common.h
+index e87470eac..9b68d5857 100644
+--- a/drivers/staging/media/meson/vdec/codec_hevc_common.h
++++ b/drivers/staging/media/meson/vdec/codec_hevc_common.h
+@@ -66,6 +66,8 @@ struct codec_hevc_slot {
+ struct codec_hevc_common {
+ 	struct codec_hevc_slot slots[MAX_REF_PIC_NUM];
+ 	bool	   slots_changed;	/* the hardware's table is out of date */
++	/* h96 0073: CAPTURE buffers that were there, but are still references */
++	unsigned int bufs_refused;
+ 
+ 	void      *fbc_buffer_vaddr[MAX_REF_PIC_NUM];
+ 	dma_addr_t fbc_buffer_paddr[MAX_REF_PIC_NUM];
+diff --git a/drivers/staging/media/meson/vdec/codec_vp9.c b/drivers/staging/media/meson/vdec/codec_vp9.c
+index 15a0c613b..063dad127 100644
+--- a/drivers/staging/media/meson/vdec/codec_vp9.c
++++ b/drivers/staging/media/meson/vdec/codec_vp9.c
+@@ -18,6 +18,7 @@
+ /* HEVC reg mapping */
+ #define VP9_DEC_STATUS_REG	HEVC_ASSIST_SCRATCH_0
+ 	#define VP9_10B_DECODE_SLICE	5
++	#define VP9_10B_DISCARD_NAL	6
+ 	#define VP9_HEAD_PARSER_DONE	0xf0
+ #define VP9_RPM_BUFFER		HEVC_ASSIST_SCRATCH_1
+ #define VP9_SHORT_TERM_RPS	HEVC_ASSIST_SCRATCH_2
+@@ -430,6 +431,7 @@ struct vp9_frame {
+ 	int index;
+ 	int intra_only;
+ 	int show;
++	bool hidden;	/* h96 0073: decoded with show_frame = 0, even if it is shown by now */
+ 	int type;
+ 	int done;
+ 	unsigned int width;
+@@ -773,10 +775,16 @@ static u32 codec_vp9_num_pending_bufs(struct amvdec_session *sess)
+ {
+ 	struct codec_vp9 *vp9 = sess->priv;
+ 
++	u32 ret;
++
+ 	if (!vp9)
+ 		return 0;
+ 
+-	return vp9->frames_num;
++	mutex_lock(&vp9->lock);
++	ret = vp9->frames_num;
++	mutex_unlock(&vp9->lock);
++
++	return ret;
+ }
+ 
+ static int codec_vp9_alloc_workspace(struct amvdec_core *core,
+@@ -1161,11 +1169,16 @@ static void codec_vp9_set_mpred_mv(struct amvdec_core *core,
+ 	if (!codec_vp9_frame_is_live(vp9, prev))
+ 		prev = NULL;
+ 
++	/*
++	 * h96 0073: not in error resilient mode, which live streams use: the motion vectors of
++	 * almost every picture were wrong.
++	 */
+ 	use_prev_frame_mvs = prev &&
++			     !vp9->rpm_param.p.error_resilient_mode &&
+ 			     prev->width == vp9->cur_frame->width &&
+ 			     prev->height == vp9->cur_frame->height &&
+ 			     !prev->intra_only &&
+-			     prev->show &&
++			     !prev->hidden &&
+ 			     prev->type != KEY_FRAME;
+ 
+ 	if (!prev)
+@@ -1204,7 +1217,7 @@ static void codec_vp9_update_next_ref(struct codec_vp9 *vp9)
+ 	int mask;
+ 
+ 	refresh_frame_flags = vp9->cur_frame->type == KEY_FRAME ?
+-				0xff : param->p.refresh_frame_flags;
++				0xff : param->p.refresh_frame_flags & 0xff;
+ 
+ 	for (mask = refresh_frame_flags; mask; mask >>= 1) {
+ 		pr_debug("mask=%08X; ref_index=%d\n", mask, ref_index);
+@@ -1250,7 +1263,7 @@ static void codec_vp9_update_ref(struct codec_vp9 *vp9)
+ 		return;
+ 
+ 	refresh_frame_flags = vp9->cur_frame->type == KEY_FRAME ?
+-				0xff : param->p.refresh_frame_flags;
++				0xff : param->p.refresh_frame_flags & 0xff;
+ 
+ 	for (mask = refresh_frame_flags; mask; mask >>= 1) {
+ 		vp9->ref_frame_map[ref_index] =
+@@ -1414,7 +1427,9 @@ static unsigned int codec_vp9_held_bufs(struct codec_vp9 *vp9)
+ static bool codec_vp9_starvation_is_final(struct amvdec_session *sess,
+ 					  struct codec_vp9 *vp9)
+ {
+-	return codec_vp9_held_bufs(vp9) >= sess->num_dst_bufs;
++	/* h96 0073: and those that came back, but are still references */
++	return codec_vp9_held_bufs(vp9) + vp9->common.bufs_refused >=
++	       sess->num_dst_bufs;
+ }
+ 
+ static struct vp9_frame *codec_vp9_get_new_frame(struct amvdec_session *sess,
+@@ -1445,6 +1460,7 @@ static struct vp9_frame *codec_vp9_get_new_frame(struct amvdec_session *sess,
+ 	new_frame->index = vbuf->vb2_buf.index;
+ 	new_frame->intra_only = param->p.intra_only;
+ 	new_frame->show = param->p.show_frame;
++	new_frame->hidden = !param->p.show_frame;
+ 	new_frame->type = param->p.frame_type;
+ 	new_frame->width = vp9->width;
+ 	new_frame->height = vp9->height;
+@@ -1454,22 +1470,12 @@ static struct vp9_frame *codec_vp9_get_new_frame(struct amvdec_session *sess,
+ 	return new_frame;
+ }
+ 
+-static void codec_vp9_show_existing_frame(struct codec_vp9 *vp9)
+-{
+-	union rpm_param *param = &vp9->rpm_param;
+-
+-	if (!param->p.show_existing_frame)
+-		return;
+-
+-	pr_debug("showing frame %u\n", param->p.frame_to_show_idx);
+-}
+-
+ static void codec_vp9_rm_noshow_frame(struct amvdec_session *sess)
+ {
+ 	struct codec_vp9 *vp9 = sess->priv;
+-	struct vp9_frame *tmp;
++	struct vp9_frame *tmp, *n;
+ 
+-	list_for_each_entry(tmp, &vp9->ref_frames_list, list) {
++	list_for_each_entry_safe(tmp, n, &vp9->ref_frames_list, list) {
+ 		if (tmp->show)
+ 			continue;
+ 
+@@ -1491,7 +1497,6 @@ static void codec_vp9_rm_noshow_frame(struct amvdec_session *sess)
+ 		v4l2_m2m_buf_queue(sess->m2m_ctx, tmp->vbuf);
+ 		codec_vp9_free_frame(vp9, tmp);
+ 		vp9->frames_num--;
+-		return;
+ 	}
+ }
+ 
+@@ -1555,8 +1560,8 @@ static void codec_vp9_process_frame(struct amvdec_session *sess)
+ 	enum vp9_nf_reason why;
+ 	int intra_only;
+ 
+-	if (!param->p.show_frame)
+-		codec_vp9_rm_noshow_frame(sess);
++	/* h96 0073: before every picture, and all of them. Their buffers are needed. */
++	codec_vp9_rm_noshow_frame(sess);
+ 
+ 	vp9->cur_frame = codec_vp9_get_new_frame(sess, &why);
+ 	if (!vp9->cur_frame) {
+@@ -1578,7 +1583,6 @@ static void codec_vp9_process_frame(struct amvdec_session *sess)
+ 	if (param->p.frame_type != KEY_FRAME)
+ 		codec_vp9_sync_ref(vp9);
+ 	codec_vp9_update_next_ref(vp9);
+-	codec_vp9_show_existing_frame(vp9);
+ 
+ 	if (codec_hevc_use_mmu(core->platform->revision, sess->pixfmt_cap,
+ 			       vp9->is_10bit))
+@@ -1668,7 +1672,8 @@ static void codec_vp9_fetch_rpm(struct amvdec_session *sess)
+ 	u16 *rpm_vaddr = vp9->workspace_vaddr + RPM_OFFSET;
+ 	int i, j;
+ 
+-	for (i = 0; i < RPM_BUF_SIZE; i += 4)
++	/* h96 0073: RPM_BUF_SIZE counts bytes */
++	for (i = 0; i < RPM_BUF_SIZE / sizeof(u16); i += 4)
+ 		for (j = 0; j < 4; j++)
+ 			vp9->rpm_param.l.data[i + j] = rpm_vaddr[i + 3 - j];
+ }
+@@ -1729,6 +1734,58 @@ static void codec_vp9_show_frame(struct amvdec_session *sess)
+ 	}
+ }
+ 
++/*
++ * h96 0073: the packet holds no picture, only the number of a reference that is to be shown now.
++ * libvpx hides several pictures of a group and shows them like that when their time has come
++ * (-auto-alt-ref 2 to 6). It was decoded as if it were a picture: garbage on the screen, and
++ * wrong references for everything behind it.
++ *
++ * One that has been shown already can be repeated only while its buffer is here. Otherwise the
++ * client gets no picture for this packet; that would take a copy.
++ */
++static void codec_vp9_show_existing_frame(struct amvdec_session *sess)
++{
++	struct codec_vp9 *vp9 = sess->priv;
++	unsigned int ref = vp9->rpm_param.p.frame_to_show_idx;
++	struct vp9_frame *last = vp9->cur_frame, *frame = NULL;
++	struct vb2_v4l2_buffer *vbuf = NULL;
++
++	/*
++	 * The picture decoded last is complete, and its turn comes first. It remains the previous
++	 * one for the next picture. It is not freed here, vp9->prev_frame points to it as well.
++	 */
++	vp9->cur_frame = NULL;
++	codec_vp9_show_frame(sess);
++	vp9->cur_frame = last;
++
++	if (ref < REF_FRAMES)
++		frame = codec_vp9_get_frame_by_idx(vp9,
++						   vp9->ref_frame_map[ref]);
++	if (frame && !frame->done) {
++		vbuf = frame->vbuf;
++		frame->show = 1;
++		frame->done = 1;
++		vp9->frames_num--;
++	} else if (frame) {
++		/* Once more, which is only possible if the client has returned the same memory */
++		vbuf = v4l2_m2m_dst_buf_remove_by_idx(sess->m2m_ctx,
++						      frame->index);
++		if (vbuf && vb2_dma_contig_plane_dma_addr(&vbuf->vb2_buf, 0) !=
++			    vp9->common.slots[frame->index].y) {
++			v4l2_m2m_buf_queue(sess->m2m_ctx, vbuf);
++			vbuf = NULL;
++		}
++	}
++
++	/* Otherwise the picture before stays on the screen a little longer */
++	if (vbuf)
++		amvdec_dst_buf_done(sess, vbuf, V4L2_FIELD_NONE);
++	else
++		amvdec_drop_ts(sess);
++
++	amvdec_write_dos(sess->core, VP9_DEC_STATUS_REG, VP9_10B_DISCARD_NAL);
++}
++
+ /*
+  * h96 0027: pogashenie dolga pered proshivkoj.
+  *
+@@ -1759,17 +1816,6 @@ static void codec_vp9_capture_available(struct amvdec_session *sess,
+ 	if (!vp9->frame_pending)
+ 		goto unlock;
+ 
+-	/*
+-	 * Deshevaya proverka do vhoda v get_new_frame(). Poka my zaparkovany,
+-	 * dekodirovaniya net, znachit ref_frames_list zamorozhen. Esli imenno
+-	 * etot bufer kodek vse eshche OTSLEZHIVAET (get_frame_by_idx - eto
+-	 * "est' v spiske", a ne "zhivoj referens"), to razreshit' situaciyu on
+-	 * ne mozhet, i vhod v get_new_frame tol'ko prokrutil by ochered' i dal
+-	 * eshche odnu strochku v zhurnal.
+-	 */
+-	if (codec_vp9_get_frame_by_idx(vp9, vb->index))
+-		goto unlock;
+-
+ 	vp9->frame_pending = false;
+ 	vp9->stats.resume++;
+ 	dev_info_ratelimited(sess->core->dev,
+@@ -2467,6 +2513,14 @@ static irqreturn_t codec_vp9_threaded_isr(struct amvdec_session *sess)
+ 	pr_debug("ISR: %08X;%08X\n", dec_status, prob_status);
+ 	sess->keyframe_found = 1;
+ 
++	/* h96 0073: there are four sets of probabilities */
++	if ((prob_status & 0xff) == 0xfd && (prob_status >> 8) > 3) {
++		dev_err(core->dev, "h96 vp9: bad probability set %u\n",
++			prob_status >> 8);
++		amvdec_abort(sess);
++		goto unlock;
++	}
++
+ 	if ((prob_status & 0xff) == 0xfd && vp9->cur_frame) {
+ 		/* VP9_REQ_ADAPT_PROB */
+ 		u8 *prev_prob_b = ((u8 *)vp9->workspace_vaddr +
+@@ -2499,6 +2553,11 @@ static irqreturn_t codec_vp9_threaded_isr(struct amvdec_session *sess)
+ 	codec_vp9_update_ref(vp9);
+ 
+ 	codec_vp9_fetch_rpm(sess);
++	if (vp9->rpm_param.p.show_existing_frame) {
++		codec_vp9_show_existing_frame(sess);
++		goto unlock;
++	}
++
+ 	if (codec_vp9_process_rpm(vp9)) {
+ 		u32 w = vp9->width, h = vp9->height;
+ 		u32 bd = vp9->is_10bit ? 10 : 8;
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
+index eaf5674de..cfde2928d 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.c
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
+@@ -732,6 +732,28 @@ void amvdec_dst_buf_done(struct amvdec_session *sess,
+ }
+ EXPORT_SYMBOL_GPL(amvdec_dst_buf_done);
+ 
++/* h96 0073: the oldest packet is done without a picture of its own */
++void amvdec_drop_ts(struct amvdec_session *sess)
++{
++	struct amvdec_timestamp *tmp;
++	unsigned long flags;
++
++	spin_lock_irqsave(&sess->ts_spinlock, flags);
++	tmp = list_first_entry_or_null(&sess->timestamps,
++				       struct amvdec_timestamp, list);
++	if (tmp) {
++		list_del(&tmp->list);
++		kfree(tmp);
++		atomic_dec(&sess->esparser_queued_bufs);
++	}
++	spin_unlock_irqrestore(&sess->ts_spinlock, flags);
++
++	/* there is room for another one */
++	if (!sess->stopping)
++		schedule_work(&sess->esparser_queue_work);
++}
++EXPORT_SYMBOL_GPL(amvdec_drop_ts);
++
+ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
+ 				struct vb2_v4l2_buffer *vbuf,
+ 				u32 offset, u32 field, bool allow_drop)
+diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.h b/drivers/staging/media/meson/vdec/vdec_helpers.h
+index 6fe62ea6c..7fd3c8f32 100644
+--- a/drivers/staging/media/meson/vdec/vdec_helpers.h
++++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
+@@ -83,6 +83,7 @@ void amvdec_dst_buf_done_offset(struct amvdec_session *sess,
+ int amvdec_add_ts(struct amvdec_session *sess, u64 ts,
+ 		  struct v4l2_timecode tc, u32 offset, u32 size, u32 flags);
+ void amvdec_remove_ts(struct amvdec_session *sess, u64 ts);
++void amvdec_drop_ts(struct amvdec_session *sess);
+ 
+ /**
+  * amvdec_picture_begins() - forget the packets that contained no picture

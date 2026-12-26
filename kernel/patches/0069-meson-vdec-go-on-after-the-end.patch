@@ -1,0 +1,415 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0069] meson-vdec: go on after the end of a stream
+
+A player that seeks back at the end of a video, or plays it again, sends V4L2_DEC_CMD_START and new
+packets. The driver accepted that, but none of the decoders goes on after a drain: the H.264
+firmware takes no more data after its end sequence, the HEVC firmware answers with an error, and
+for VP9 all references are gone. Besides, videobuf2 answers -EPIPE to every VIDIOC_DQBUF once the
+last buffer has been fetched, until it is told that the stream goes on. The player hung.
+
+Now the first packet after the START begins with a decoder that has been started afresh. It has
+to be a key picture, as after a seek. Not the START itself does it, most videos end for good.
+
+Checked on the box through Android: seek to the start and "again" after the end of the video, for
+H.264, HEVC and VP9, every picture compared with ffmpeg's.
+
+---
+diff --git a/drivers/staging/media/meson/vdec/esparser.c b/drivers/staging/media/meson/vdec/esparser.c
+index f23296dd7..908e05341 100644
+--- a/drivers/staging/media/meson/vdec/esparser.c
++++ b/drivers/staging/media/meson/vdec/esparser.c
+@@ -384,6 +384,12 @@ void esparser_queue_all_src(struct work_struct *work)
+ 		mutex_unlock(&sess->lock);
+ 		return;
+ 	}
++	if (sess->restart && v4l2_m2m_num_src_bufs_ready(sess->m2m_ctx) &&
++	    vdec_session_restart(sess)) {
++		amvdec_abort(sess);
++		mutex_unlock(&sess->lock);
++		return;
++	}
+ 	/*
+ 	 * Po specifikatsii V4L2_DEC_CMD_STOP obyazan snachala obrabotat
+ 	 * VSE prinyatye OUTPUT-bufery. Staryj break po should_stop
+diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
+index ea7e7fab1..9cefdab25 100644
+--- a/drivers/staging/media/meson/vdec/vdec.c
++++ b/drivers/staging/media/meson/vdec/vdec.c
+@@ -716,6 +716,99 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
+ 	schedule_work(&sess->esparser_queue_work);
+ }
+ 
++/* Everything that has been queued is decoded and given out, then comes V4L2_BUF_FLAG_LAST. */
++static void vdec_drain(struct amvdec_session *sess)
++{
++	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
++	unsigned long flags;
++
++	/*
++	 * h96 0031: STOP vo vremya uzhe idushchego (ili zakonchennogo, no eshche
++	 * ne START-ovannogo) drain nichego ne menyaet - inache on sbrasyval
++	 * last_sent/tajmery pryamo pod rabotayushchim vorkerom.
++	 */
++	spin_lock_irqsave(&sess->eos_lock, flags);
++	if (sess->should_stop) {
++		spin_unlock_irqrestore(&sess->eos_lock, flags);
++		return;
++	}
++	sess->should_stop = 1;
++	sess->last_sent = 0;
++	sess->drain_done = 0;
++	sess->eos_pending = 0;
++	sess->frames_after_last = 0;
++	sess->stop_jiffies = jiffies;
++	sess->last_dst_jiffies = sess->stop_jiffies;
++	sess->eos_armed_gen = ++sess->eos_gen;
++	spin_unlock_irqrestore(&sess->eos_lock, flags);
++
++	v4l2_m2m_mark_stopped(sess->m2m_ctx);
++
++	/*
++	 * EOS stavit kormilka (esparser_queue_all_src) POSLE poslednego
++	 * realnogo bufera - zdes lish pinaem ee na sluchaj, esli novye
++	 * bufery uzhe ne pridut.
++	 */
++	schedule_work(&sess->esparser_queue_work);
++
++	if (codec_ops->drain) {
++		sess->drain_prev_queued = -1;
++		sess->drain_stable_ticks = 0;
++		sess->drain_total_ticks = 0;
++		schedule_delayed_work(&sess->drain_work,
++				      msecs_to_jiffies(50));
++	}
++
++	/* h96 21.09: strakhovka - drain obyazan zakonchitsya buferom s LAST */
++	schedule_delayed_work(&sess->eos_work, msecs_to_jiffies(250));
++}
++
++/* h96 0069: everything a session needs to decode. Called with sess->lock held. */
++static int vdec_session_start(struct amvdec_session *sess)
++{
++	struct amvdec_core *core = sess->core;
++	int ret;
++
++	sess->vififo_size = SIZE_VIFIFO;
++	sess->vififo_vaddr =
++		dma_alloc_coherent(sess->core->dev, sess->vififo_size,
++				   &sess->vififo_paddr, GFP_KERNEL);
++	if (!sess->vififo_vaddr) {
++		dev_err(sess->core->dev, "Failed to request VIFIFO buffer\n");
++		return -ENOMEM;
++	}
++
++	vdec_eos_reset(sess);
++	sess->stopping = 0;
++	sess->restart = 0;
++	sess->keyframe_found = 0;
++	sess->last_offset = 0;
++	sess->wrap_count = 0;
++	sess->stream_width = 0;
++	sess->stream_height = 0;
++	sess->pixelaspect.numerator = 1;
++	sess->pixelaspect.denominator = 1;
++	atomic_set(&sess->esparser_queued_bufs, 0);
++	v4l2_ctrl_s_ctrl(sess->ctrl_min_buf_capture, 1);
++
++	ret = vdec_poweron(sess);
++	if (ret) {
++		dma_free_coherent(sess->core->dev, sess->vififo_size,
++				  sess->vififo_vaddr, sess->vififo_paddr);
++		return ret;
++	}
++
++	sess->sequence_cap = 0;
++	sess->sequence_out = 0;
++	if (vdec_codec_needs_recycle(sess))
++		sess->recycle_thread = kthread_run(vdec_recycle_thread, sess,
++						   "vdec_recycle");
++
++	sess->status = STATUS_INIT;
++	core->cur_sess = sess;
++	return 0;
++}
++
+ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ {
+ 	struct amvdec_session *sess = vb2_get_drv_priv(q);
+@@ -786,46 +879,13 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
+ 	    sess->status == STATUS_INIT)
+ 		return 0;
+ 
+-	sess->vififo_size = SIZE_VIFIFO;
+-	sess->vififo_vaddr =
+-		dma_alloc_coherent(sess->core->dev, sess->vififo_size,
+-				   &sess->vififo_paddr, GFP_KERNEL);
+-	if (!sess->vififo_vaddr) {
+-		dev_err(sess->core->dev, "Failed to request VIFIFO buffer\n");
+-		ret = -ENOMEM;
+-		goto bufs_done;
+-	}
+-
+-	vdec_eos_reset(sess);
+-	sess->stopping = 0;
+-	sess->keyframe_found = 0;
+-	sess->last_offset = 0;
+-	sess->wrap_count = 0;
+-	sess->stream_width = 0;
+-	sess->stream_height = 0;
+-	sess->pixelaspect.numerator = 1;
+-	sess->pixelaspect.denominator = 1;
+-	atomic_set(&sess->esparser_queued_bufs, 0);
+-	v4l2_ctrl_s_ctrl(sess->ctrl_min_buf_capture, 1);
+-
+-	ret = vdec_poweron(sess);
++	ret = vdec_session_start(sess);
+ 	if (ret)
+-		goto vififo_free;
+-
+-	sess->sequence_cap = 0;
+-	sess->sequence_out = 0;
+-	if (vdec_codec_needs_recycle(sess))
+-		sess->recycle_thread = kthread_run(vdec_recycle_thread, sess,
+-						   "vdec_recycle");
++		goto bufs_done;
+ 
+-	sess->status = STATUS_INIT;
+-	core->cur_sess = sess;
+ 	schedule_work(&sess->esparser_queue_work);
+ 	return 0;
+ 
+-vififo_free:
+-	dma_free_coherent(sess->core->dev, sess->vififo_size,
+-			  sess->vififo_vaddr, sess->vififo_paddr);
+ bufs_done:
+ 	while ((buf = v4l2_m2m_src_buf_remove(sess->m2m_ctx)))
+ 		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_QUEUED);
+@@ -860,11 +920,79 @@ static void vdec_reset_timestamps(struct amvdec_session *sess)
+ 	}
+ }
+ 
++/* h96 0069: the opposite of vdec_session_start() */
++static void vdec_session_stop(struct amvdec_session *sess)
++{
++	struct amvdec_core *core = sess->core;
++
++	/*
++	 * Ne po vdec_codec_needs_recycle(): ono chitaet TEKUSHCHIJ
++	 * fmt_out, a on mog smenit'sya cherez S_FMT - togda potok
++	 * ostavalsya zhit' sirotoj.
++	 */
++	if (sess->recycle_thread) {
++		kthread_stop(sess->recycle_thread);
++		sess->recycle_thread = NULL;
++	}
++
++	/* h96 03.09 (H4): drain() внутри poweroff перевзводит esparser-работу
++	 * через dst_buf_done; блокирует "if(!stopping) schedule_work" +
++	 * stopping=1 (выставлен в начале stop_streaming). cancel_work_sync
++	 * здесь УБРАН - он под sess->lock давал AB-BA дедлок (см. выше). */
++	vdec_poweroff(sess);
++	vdec_free_canvas(sess);
++	dma_free_coherent(sess->core->dev, sess->vififo_size,
++			  sess->vififo_vaddr, sess->vififo_paddr);
++	vdec_reset_timestamps(sess);
++	amvdec_reset_bufs_recycle(sess);
++
++	/*
++	 * Poryadok vazhen: snachala ubiraem sessiyu iz core->cur_sess,
++	 * i tol'ko potom osvobozhdaem priv. Ran'she bylo naoborot, i
++	 * tred preryvaniya uspeval vzyat' eshche nenulevoj cur_sess i
++	 * obratit'sya k uzhe osvobozhdennoj pamyati.
++	 */
++	core->cur_sess = NULL;
++	kfree(sess->priv);
++	sess->priv = NULL;
++	sess->status = STATUS_STOPPED;
++
++	sess->keyframe_found = 0;
++	sess->last_offset = 0;
++	sess->wrap_count = 0;
++	sess->sequence_cap = 0;
++	sess->sequence_out = 0;
++	atomic_set(&sess->esparser_queued_bufs, 0);
++}
++
++/*
++ * h96 0069: behind the end of a stream none of the decoders goes on. The H.264 firmware takes no
++ * more data after its end sequence, the HEVC firmware answers with an error, and for VP9 all
++ * references are gone. The specification lets the client continue after V4L2_DEC_CMD_START, and
++ * the Android component does so when a video is played again or sought back at its end: the
++ * player hung. So the first packet that comes then starts the decoder afresh; not
++ * V4L2_DEC_CMD_START itself, most videos end for good.
++ */
++int vdec_session_restart(struct amvdec_session *sess)
++{
++	unsigned int drain = sess->should_stop;
++	int ret;
++
++	sess->stopping = 1;
++	cancel_delayed_work_sync(&sess->drain_work);
++	cancel_delayed_work_sync(&sess->eos_work);
++	vdec_session_stop(sess);
++	ret = vdec_session_start(sess);
++	if (!ret && drain)
++		vdec_drain(sess);
++
++	return ret;
++}
++
+ static void vdec_stop_streaming(struct vb2_queue *q)
+ {
+ 	struct amvdec_session *sess = vb2_get_drv_priv(q);
+ 	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
+-	struct amvdec_core *core = sess->core;
+ 
+ 	struct vb2_v4l2_buffer *buf;
+ 
+@@ -890,44 +1018,7 @@ static void vdec_stop_streaming(struct vb2_queue *q)
+ 	    sess->status == STATUS_INIT ||
+ 	    (sess->status == STATUS_NEEDS_RESUME &&
+ 	     (!sess->streamon_out || !sess->streamon_cap))) {
+-		/*
+-		 * Ne po vdec_codec_needs_recycle(): ono chitaet TEKUSHCHIJ
+-		 * fmt_out, a on mog smenit'sya cherez S_FMT - togda potok
+-		 * ostavalsya zhit' sirotoj.
+-		 */
+-		if (sess->recycle_thread) {
+-			kthread_stop(sess->recycle_thread);
+-			sess->recycle_thread = NULL;
+-		}
+-
+-		/* h96 03.09 (H4): drain() внутри poweroff перевзводит esparser-работу
+-		 * через dst_buf_done; блокирует "if(!stopping) schedule_work" +
+-		 * stopping=1 (выставлен в начале stop_streaming). cancel_work_sync
+-		 * здесь УБРАН - он под sess->lock давал AB-BA дедлок (см. выше). */
+-		vdec_poweroff(sess);
+-		vdec_free_canvas(sess);
+-		dma_free_coherent(sess->core->dev, sess->vififo_size,
+-				  sess->vififo_vaddr, sess->vififo_paddr);
+-		vdec_reset_timestamps(sess);
+-		amvdec_reset_bufs_recycle(sess);
+-
+-		/*
+-		 * Poryadok vazhen: snachala ubiraem sessiyu iz core->cur_sess,
+-		 * i tol'ko potom osvobozhdaem priv. Ran'she bylo naoborot, i
+-		 * tred preryvaniya uspeval vzyat' eshche nenulevoj cur_sess i
+-		 * obratit'sya k uzhe osvobozhdennoj pamyati.
+-		 */
+-		core->cur_sess = NULL;
+-		kfree(sess->priv);
+-		sess->priv = NULL;
+-		sess->status = STATUS_STOPPED;
+-
+-		sess->keyframe_found = 0;
+-		sess->last_offset = 0;
+-		sess->wrap_count = 0;
+-		sess->sequence_cap = 0;
+-		sess->sequence_out = 0;
+-		atomic_set(&sess->esparser_queued_bufs, 0);
++		vdec_session_stop(sess);
+ 	}
+ 
+ 	/*
+@@ -1249,7 +1340,6 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ 	struct amvdec_session *sess = file_to_amvdec_session(file);
+ 	struct amvdec_codec_ops *codec_ops = sess->fmt_out->codec_ops;
+ 	struct device *dev = sess->core->dev;
+-	unsigned long flags;
+ 	int ret;
+ 
+ 	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, fh, cmd);
+@@ -1262,11 +1352,21 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ 	if (cmd->cmd == V4L2_DEC_CMD_START) {
+ 		cancel_delayed_work_sync(&sess->drain_work);
+ 		cancel_delayed_work_sync(&sess->eos_work);
++		mutex_lock(&sess->lock);
+ 		v4l2_m2m_clear_state(sess->m2m_ctx);
++		/*
++		 * h96 0069: once the client has taken the buffer with V4L2_BUF_FLAG_LAST,
++		 * videobuf2 answers -EPIPE to every VIDIOC_DQBUF until it is told that the
++		 * stream goes on.
++		 */
++		vb2_clear_last_buffer_dequeued(&sess->m2m_ctx->cap_q_ctx.q);
+ 		if (sess->frames_after_last)
+ 			dev_warn(dev, "vdec: %u kadr(ov) prishli POSLE LAST i poteryany\n",
+ 				 sess->frames_after_last);
++		if (sess->eos_queued || sess->drain_done || sess->last_sent)
++			sess->restart = 1;
+ 		vdec_eos_reset(sess);
++		mutex_unlock(&sess->lock);
+ 		return 0;
+ 	}
+ 
+@@ -1276,47 +1376,12 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
+ 
+ 	dev_dbg(dev, "Received V4L2_DEC_CMD_STOP\n");
+ 
+-	/*
+-	 * h96 0031: STOP vo vremya uzhe idushchego (ili zakonchennogo, no eshche
+-	 * ne START-ovannogo) drain nichego ne menyaet - inache on sbrasyval
+-	 * last_sent/tajmery pryamo pod rabotayushchim vorkerom.
+-	 */
+-	spin_lock_irqsave(&sess->eos_lock, flags);
+-	if (sess->should_stop) {
+-		spin_unlock_irqrestore(&sess->eos_lock, flags);
+-		return 0;
+-	}
+-	sess->should_stop = 1;
+-	sess->last_sent = 0;
+-	sess->drain_done = 0;
+-	sess->eos_pending = 0;
+-	sess->frames_after_last = 0;
+-	sess->stop_jiffies = jiffies;
+-	sess->last_dst_jiffies = sess->stop_jiffies;
+-	sess->eos_armed_gen = ++sess->eos_gen;
+-	spin_unlock_irqrestore(&sess->eos_lock, flags);
+-
+-	v4l2_m2m_mark_stopped(sess->m2m_ctx);
+-
+-	/*
+-	 * EOS stavit kormilka (esparser_queue_all_src) POSLE poslednego
+-	 * realnogo bufera - zdes lish pinaem ee na sluchaj, esli novye
+-	 * bufery uzhe ne pridut.
+-	 */
+-	schedule_work(&sess->esparser_queue_work);
+-
+-	if (codec_ops->drain) {
+-		sess->drain_prev_queued = -1;
+-		sess->drain_stable_ticks = 0;
+-		sess->drain_total_ticks = 0;
+-		schedule_delayed_work(&sess->drain_work,
+-				      msecs_to_jiffies(50));
+-	} else if (codec_ops->eos_sequence) {
++	/* h96 0069: under the lock, a restart may be on its way and takes the drain along */
++	mutex_lock(&sess->lock);
++	vdec_drain(sess);
++	mutex_unlock(&sess->lock);
++	if (!codec_ops->drain && codec_ops->eos_sequence)
+ 		vdec_wait_inactive(sess);
+-	}
+-
+-	/* h96 21.09: strakhovka - drain obyazan zakonchitsya buferom s LAST */
+-	schedule_delayed_work(&sess->eos_work, msecs_to_jiffies(250));
+ 
+ 	return ret;
+ }
+diff --git a/drivers/staging/media/meson/vdec/vdec.h b/drivers/staging/media/meson/vdec/vdec.h
+index d03ffa848..16c0c72ee 100644
+--- a/drivers/staging/media/meson/vdec/vdec.h
++++ b/drivers/staging/media/meson/vdec/vdec.h
+@@ -333,6 +333,7 @@ struct amvdec_session {
+ 	unsigned int should_stop;
+ 	unsigned int eos_queued;
+ 	unsigned int stopping; /* h96: teardown идёт, кормилку не перевзводить */
++	unsigned int restart; /* h96 0069: the decoder is at its end, see vdec_session_restart() */
+ 	unsigned int keyframe_found;
+ 	unsigned int num_dst_bufs;
+ 	/* h96 0049: size reported by the firmware, 0 until it parsed the stream */
+@@ -384,5 +385,6 @@ static inline struct amvdec_session *file_to_amvdec_session(struct file *filp)
+ }
+ 
+ u32 amvdec_get_output_size(struct amvdec_session *sess);
++int vdec_session_restart(struct amvdec_session *sess);
+ 
+ #endif
