@@ -18,7 +18,7 @@ Found by review. The moment is short, nobody has seen it happen.
 
 ---
 diff --git a/drivers/gpu/drm/meson/meson_crtc.c b/drivers/gpu/drm/meson/meson_crtc.c
-index b1fceaa44..92f4e9620 100644
+index 559be43665..95187347b3 100644
 --- a/drivers/gpu/drm/meson/meson_crtc.c
 +++ b/drivers/gpu/drm/meson/meson_crtc.c
 @@ -201,45 +201,38 @@ static void meson_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -26,7 +26,7 @@ index b1fceaa44..92f4e9620 100644
  }
  
 -static void meson_crtc_atomic_begin(struct drm_crtc *crtc,
--				    struct drm_atomic_state *state)
+-				    struct drm_atomic_commit *state)
 -{
 -	struct meson_crtc *meson_crtc = to_meson_crtc(crtc);
 -	unsigned long flags;
@@ -42,7 +42,7 @@ index b1fceaa44..92f4e9620 100644
 -}
 -
  static void meson_crtc_atomic_flush(struct drm_crtc *crtc,
- 				    struct drm_atomic_state *state)
+ 				    struct drm_atomic_commit *state)
  {
  	struct meson_crtc *meson_crtc = to_meson_crtc(crtc);
  	struct meson_drm *priv = meson_crtc->priv;
@@ -165,7 +165,7 @@ index b1fceaa44..92f4e9620 100644
  
  int meson_crtc_create(struct meson_drm *priv)
 diff --git a/drivers/gpu/drm/meson/meson_overlay.c b/drivers/gpu/drm/meson/meson_overlay.c
-index 4513046df..91eb0e852 100644
+index 092cb89932..226e306d1c 100644
 --- a/drivers/gpu/drm/meson/meson_overlay.c
 +++ b/drivers/gpu/drm/meson/meson_overlay.c
 @@ -859,9 +859,13 @@ static void meson_overlay_atomic_disable(struct drm_plane *plane,
@@ -191,7 +191,7 @@ index 4513046df..91eb0e852 100644
  
  static const struct drm_plane_helper_funcs meson_overlay_helper_funcs = {
 diff --git a/drivers/gpu/drm/meson/meson_plane.c b/drivers/gpu/drm/meson/meson_plane.c
-index f8d0e0874..d67476e21 100644
+index 76eb8b80ad..e4eb496f62 100644
 --- a/drivers/gpu/drm/meson/meson_plane.c
 +++ b/drivers/gpu/drm/meson/meson_plane.c
 @@ -402,6 +402,10 @@ static void meson_plane_atomic_disable(struct drm_plane *plane,

@@ -1,0 +1,101 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0096] drm/meson: reset the HDMI PLL again when it does not lock
+
+Whenever the display is switched on, the driver starts the HDMI PLL and waits until it has locked. On
+GXBB, GXL and GXM it waited without a time limit and without a second attempt. Amlogic's driver resets
+the PLL again when it has not locked, and this driver does the same on G12A.
+
+A program that switches the display on would stay in the kernel for good. In a resume, when the picture
+was on at the beginning of the sleep, it would be worse: user space is still frozen, nobody feeds the
+watchdog, and it restarts the box half a minute later without any record.
+
+Give each attempt 2 ms, reset the PLL and try again, and say so in the log. The twentieth and last
+attempt gets half a second, in case a PLL only needs more time.
+
+---
+diff --git a/drivers/gpu/drm/meson/meson_vclk.c b/drivers/gpu/drm/meson/meson_vclk.c
+index dfe0c28a0..a5860e2c2 100644
+--- a/drivers/gpu/drm/meson/meson_vclk.c
++++ b/drivers/gpu/drm/meson/meson_vclk.c
+@@ -232,6 +232,37 @@ static void meson_vid_pll_set(struct meson_drm *priv, unsigned int div)
+ 				VID_PLL_EN, VID_PLL_EN);
+ }
+ 
++/*
++ * The PLL of GXBB, GXL and GXM does not always lock at the first attempt. Amlogic's own driver resets
++ * it and tries again. Without that the wait for the bit never ends: the display stays dark, and in the
++ * middle of a resume, with user space still frozen, nobody feeds the watchdog.
++ */
++static void meson_hdmi_pll_wait_for_lock(struct meson_drm *priv)
++{
++	unsigned int val = 0, attempt;
++
++	for (attempt = 0; attempt < 20; ++attempt) {
++		if (attempt) {
++			regmap_update_bits(priv->hhi, HHI_HDMI_PLL_CNTL,
++					   HDMI_PLL_RESET, HDMI_PLL_RESET);
++			regmap_update_bits(priv->hhi, HHI_HDMI_PLL_CNTL,
++					   HDMI_PLL_RESET, 0);
++		}
++
++		/* 50 us are enough for Amlogic's driver. The last attempt gets all the time it wants. */
++		if (!regmap_read_poll_timeout(priv->hhi, HHI_HDMI_PLL_CNTL, val,
++					      (val & HDMI_PLL_LOCK), 10,
++					      attempt < 19 ? 2000 : 500000)) {
++			if (attempt)
++				dev_info(priv->dev, "HDMI PLL locked after %u more resets\n",
++					 attempt);
++			return;
++		}
++	}
++
++	dev_err(priv->dev, "HDMI PLL does not lock (0x%08x)\n", val);
++}
++
+ /*
+  * Setup VCLK2 for 27MHz, and enable clocks for ENCI and VDAC
+  *
+@@ -251,9 +282,7 @@ static void meson_venci_cvbs_clock_config(struct meson_drm *priv)
+ 		regmap_write(priv->hhi, HHI_HDMI_PLL_CNTL6, 0x00000e55);
+ 		regmap_write(priv->hhi, HHI_HDMI_PLL_CNTL, 0x4800023d);
+ 
+-		/* Poll for lock bit */
+-		regmap_read_poll_timeout(priv->hhi, HHI_HDMI_PLL_CNTL, val,
+-					 (val & HDMI_PLL_LOCK), 10, 0);
++		meson_hdmi_pll_wait_for_lock(priv);
+ 	} else if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXM) ||
+ 		   meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXL)) {
+ 		regmap_write(priv->hhi, HHI_HDMI_PLL_CNTL, 0x4000027b);
+@@ -269,9 +298,7 @@ static void meson_venci_cvbs_clock_config(struct meson_drm *priv)
+ 		regmap_update_bits(priv->hhi, HHI_HDMI_PLL_CNTL,
+ 					HDMI_PLL_RESET, 0);
+ 
+-		/* Poll for lock bit */
+-		regmap_read_poll_timeout(priv->hhi, HHI_HDMI_PLL_CNTL, val,
+-					 (val & HDMI_PLL_LOCK), 10, 0);
++		meson_hdmi_pll_wait_for_lock(priv);
+ 	} else if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A)) {
+ 		regmap_write(priv->hhi, HHI_HDMI_PLL_CNTL, 0x1a0504f7);
+ 		regmap_write(priv->hhi, HHI_HDMI_PLL_CNTL2, 0x00010000);
+@@ -510,9 +537,7 @@ static void meson_hdmi_pll_set_params(struct meson_drm *priv, unsigned int m,
+ 		regmap_update_bits(priv->hhi, HHI_HDMI_PLL_CNTL,
+ 				   0x7 << 28, HHI_HDMI_PLL_CNTL_EN);
+ 
+-		/* Poll for lock bit */
+-		regmap_read_poll_timeout(priv->hhi, HHI_HDMI_PLL_CNTL,
+-					 val, (val & HDMI_PLL_LOCK), 10, 0);
++		meson_hdmi_pll_wait_for_lock(priv);
+ 	} else if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXM) ||
+ 		   meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXL)) {
+ 		regmap_write(priv->hhi, HHI_HDMI_PLL_CNTL, 0x40000200 | m);
+@@ -528,9 +553,7 @@ static void meson_hdmi_pll_set_params(struct meson_drm *priv, unsigned int m,
+ 		regmap_update_bits(priv->hhi, HHI_HDMI_PLL_CNTL,
+ 				HDMI_PLL_RESET, 0);
+ 
+-		/* Poll for lock bit */
+-		regmap_read_poll_timeout(priv->hhi, HHI_HDMI_PLL_CNTL, val,
+-				(val & HDMI_PLL_LOCK), 10, 0);
++		meson_hdmi_pll_wait_for_lock(priv);
+ 	} else if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A)) {
+ 		regmap_write(priv->hhi, HHI_HDMI_PLL_CNTL, 0x0b3a0400 | m);
+ 

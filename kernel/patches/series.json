@@ -3,10 +3,10 @@
   "description": "Linux kernel for H96 Pro Plus (Amlogic S912/GXM): the ACTIVE series in application order, plus the status of every other file in kernel/patches. Applied by build/prepare-kernel.sh.",
   "base": {
     "repository": "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git",
-    "tag": "v7.1.13",
-    "tag_object": "5339a0e8215392097006985f1597d92c0b64bace",
-    "commit": "81d3924095fd017e473332a9b6dd6dd0e3d9a59b",
-    "note": "until build #115 the base was v7.1 (commit 8cd9520d35a6c38db6567e97dd93b1f11f185dc6); the byte-exact comparisons below were made with it. On v7.1.13 only 0072 had to be renewed: Linux had corrected the same leak in vdec_open by itself (99f3527bd). The 73 steps give the source tree that build #116 was made from"
+    "tag": "v7.4",
+    "tag_object": "bff023e2cc93e997327b43f4526eafbdf1b62eb8",
+    "commit": "87b69755cfd30f028f8f8822a7f1ea88036f7d88",
+    "note": "since build #118. Earlier bases, each with its own form of the patches, are in the history of this repository: v7.1.13 for build #116 (commit 6857522), v7.1 for #115 and before (commit 13c3a33); the byte-exact comparisons below were made with v7.1. For v7.4 the snapshot of step 4 and 0049, 0067, 0085, 0092 were renewed, and 0066 is not needed any more, Linux has it. v7.4 has only the Binder driver in Rust: see DEVELOPMENT.md for the tools"
   },
   "active": [
     {
@@ -143,8 +143,8 @@
       "step": 22,
       "copy": "../meson_gx_pm.c",
       "to": "drivers/firmware/meson/meson_gx_pm.c",
-      "build": "#112",
-      "note": "canonical PM driver; its Kconfig/Makefile hooks come from step 4"
+      "build": "#118",
+      "note": "canonical PM driver; its Kconfig/Makefile hooks come from step 4. Since #118 it says what has woken the box and sleeps on after the false power key of the first sleep"
     },
     {
       "step": 23,
@@ -169,7 +169,8 @@
       "step": 26,
       "copy": "../config/h96proplus_defconfig",
       "to": "arch/arm64/configs/h96proplus_defconfig",
-      "note": "savedefconfig of the #112 .config (sha256 1070eb3f...); regenerates that .config byte for byte"
+      "note": "for v7.4 since 2026-12-26: Rust and the Binder driver in Rust, no MODVERSIONS (Rust does not go together with it); none of the other arm64 platforms and PCI network cards, 1383 options less than before; exFAT, USB sound and gamepad drivers built in, because the image has no modules; detectors for lock-ups that only write to the log, except DPM_WATCHDOG, which names a driver that does not suspend or resume within 20 s and stops the kernel, so that the watchdog restarts the box",
+      "build": "#118"
     },
     {
       "step": 27,
@@ -289,13 +290,6 @@
       "method": "apply",
       "build": "#115",
       "note": "HEVC: the last pictures before a new size were lost"
-    },
-    {
-      "step": 44,
-      "file": "0066-mm-cma-keep-pages-still-in-use.patch",
-      "method": "apply",
-      "build": "#115",
-      "note": "upstream backport (Rik van Riel): CMA pages that are still in use are not given back; not seen on the box"
     },
     {
       "step": 45,
@@ -499,6 +493,27 @@
       "method": "apply",
       "build": "#115",
       "note": "found by review: a picture buffer that comes back with other memory while the decoder is starting"
+    },
+    {
+      "step": 74,
+      "file": "0096-drm-meson-hdmi-pll-that-does-not-lock.patch",
+      "method": "apply",
+      "build": "#118",
+      "note": "the display driver waited for the HDMI PLL without a limit and without a second attempt; found by reading, 150 of 150 starts locked at once on the box"
+    },
+    {
+      "step": 75,
+      "file": "0097-drm-meson-hdmi-resume-before-the-display.patch",
+      "method": "apply",
+      "build": "#118",
+      "note": "after a sleep the HDMI transmitter is set up before its interrupt and before the display use it. Without it the box froze in meson_drv_pm_resume() in the first sleep with the picture on; with it 46 of 46 such sleeps were fine, 15 on v7.1.13 and 31 on v7.4"
+    },
+    {
+      "step": 76,
+      "file": "0098-drm-meson-look-for-the-tv-after-a-sleep.patch",
+      "method": "apply",
+      "build": "#118",
+      "note": "found by reading: a TV that was switched on during the sleep"
     }
   ],
   "verification": {
@@ -522,7 +537,9 @@
     "#113": "#112 + AVC experiment knobs (0045 vdec1_hz, 0047 h264_vendor_init, 0048 vdec1_mcrcc_reset) - experimental image boot113r, not a baseline; these knobs were never published as patch files",
     "#114": "#112 + 0049..0055 (2026-12-25) = this series up to step 33",
     "#115": "#114 + 0056..0095 and the faster Wi-Fi bus in the DTS (2026-12-26) = the whole series",
-    "#116": "the same 73 steps on Linux v7.1.13 instead of v7.1 (2026-12-26)"
+    "#116": "the same 73 steps on Linux v7.1.13 instead of v7.1 (2026-12-26)",
+    "#117": "#116 + 0096..0098, the wake-up reason and the detectors (2026-12-26); only started from memory, never installed",
+    "#118": "Linux v7.4: all steps of #117 except 44, Binder in Rust (2026-12-26) = the whole series"
   },
   "not_applied": [
     {
@@ -661,6 +678,11 @@
     {
       "file": "hevc/README.md",
       "status": "description"
+    },
+    {
+      "file": "0066-mm-cma-keep-pages-still-in-use.patch",
+      "status": "upstream",
+      "note": "step 44 until build #116; Linux 7.4 has the same change"
     }
   ],
   "unnumbered_gaps": "0011, 0043, 0045, 0047, 0048: no patch files; 0045/0047/0048 were the #113 AVC experiment knobs, removed from the tree again"

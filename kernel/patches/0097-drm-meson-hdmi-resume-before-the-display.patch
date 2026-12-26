@@ -1,0 +1,109 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0097] drm/meson: wake the HDMI transmitter up before its interrupt and the display
+
+Two things happen in the wrong order when the box wakes up:
+
+- the interrupt of the HDMI transmitter comes on before the transmitter has been set up again. A TV
+  that was switched on or off meanwhile has left an interrupt waiting, its handler reads registers of
+  the transmitter, and that read may never end. Jonas Karlman has seen exactly this on G12B: "The G12B
+  can trigger an IRQ (stat=0x40) very early during resume_irq that causes a system freeze"
+  (linux-amlogic, 18 May 2026, "drm/meson: dw-hdmi", patch 13 of 13, not merged);
+- if the picture was on at the beginning of the sleep, the display's resume sets the mode again: it
+  programs the transmitter and its PHY. The device tree of GX lists the display (vpu) before the
+  transmitter (hdmi-tx), and devices are resumed in the order in which they were registered. So the
+  display uses the transmitter before it is set up, and then the transmitter's own resume resets the
+  block and throws the new settings away.
+
+Do the transmitter's part in the late and early phases, before and after everything else, and keep its
+interrupt off in between. In the same way, request the interrupt after the first reset, not before it.
+
+Seen on this box and then provoked: a sleep started by hand ("echo mem > /sys/power/state") while the
+picture was on. Without the patch the first one ended in the freeze, and the log ended with
+"meson-drm d0100000.vpu: PM: calling meson_drv_pm_resume". With it 46 of 46 were fine, 15 on Linux 7.1.13
+and 31 on 7.4, and the transmitter's settings were the same afterwards. The power button never showed
+this: Android switches the display off before the sleep.
+
+---
+diff --git a/drivers/gpu/drm/meson/meson_dw_hdmi.c b/drivers/gpu/drm/meson/meson_dw_hdmi.c
+index 24889ff91..6b031c060 100644
+--- a/drivers/gpu/drm/meson/meson_dw_hdmi.c
++++ b/drivers/gpu/drm/meson/meson_dw_hdmi.c
+@@ -147,6 +147,7 @@ struct meson_dw_hdmi {
+ 	struct reset_control *hdmitx_apb;
+ 	struct reset_control *hdmitx_ctrl;
+ 	struct reset_control *hdmitx_phy;
++	int irq;
+ 	u32 irq_stat;
+ 	struct dw_hdmi *hdmi;
+ 	struct drm_bridge *bridge;
+@@ -746,6 +747,10 @@ static int meson_dw_hdmi_bind(struct device *dev, struct device *master,
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0)
+ 		return irq;
++	meson_dw_hdmi->irq = irq;
++
++	/* Before the interrupt is requested, for the same reason as in meson_dw_hdmi_pm_suspend() */
++	meson_dw_hdmi_init(meson_dw_hdmi);
+ 
+ 	ret = devm_request_threaded_irq(dev, irq, dw_hdmi_top_irq,
+ 					dw_hdmi_top_thread_irq, IRQF_SHARED,
+@@ -755,8 +760,6 @@ static int meson_dw_hdmi_bind(struct device *dev, struct device *master,
+ 		return ret;
+ 	}
+ 
+-	meson_dw_hdmi_init(meson_dw_hdmi);
+-
+ 	/* Bridge / Connector */
+ 
+ 	dw_plat_data->priv_data = meson_dw_hdmi;
+@@ -776,8 +779,11 @@ static int meson_dw_hdmi_bind(struct device *dev, struct device *master,
+ 	platform_set_drvdata(pdev, meson_dw_hdmi);
+ 
+ 	meson_dw_hdmi->hdmi = dw_hdmi_probe(pdev, &meson_dw_hdmi->dw_plat_data);
+-	if (IS_ERR(meson_dw_hdmi->hdmi))
++	if (IS_ERR(meson_dw_hdmi->hdmi)) {
++		/* the memory goes back now: nothing for a later suspend to find */
++		platform_set_drvdata(pdev, NULL);
+ 		return PTR_ERR(meson_dw_hdmi->hdmi);
++	}
+ 
+ 	meson_dw_hdmi->bridge = of_drm_find_and_get_bridge(pdev->dev.of_node);
+ 
+@@ -810,6 +816,13 @@ static int __maybe_unused meson_dw_hdmi_pm_suspend(struct device *dev)
+ 	if (!meson_dw_hdmi)
+ 		return 0;
+ 
++	/*
++	 * Both handlers of this interrupt read registers of the transmitter. Keep them away
++	 * until meson_dw_hdmi_init() has reset it again: an access in the middle of the reset
++	 * may never end.
++	 */
++	disable_irq(meson_dw_hdmi->irq);
++
+ 	/* Reset TOP */
+ 	meson_dw_hdmi->data->top_write(meson_dw_hdmi,
+ 				       HDMITX_TOP_SW_RESET, 0);
+@@ -828,6 +841,8 @@ static int __maybe_unused meson_dw_hdmi_pm_resume(struct device *dev)
+ 
+ 	dw_hdmi_resume(meson_dw_hdmi->hdmi);
+ 
++	enable_irq(meson_dw_hdmi->irq);
++
+ 	return 0;
+ }
+ 
+@@ -842,8 +857,12 @@ static void meson_dw_hdmi_remove(struct platform_device *pdev)
+ }
+ 
+ static const struct dev_pm_ops meson_dw_hdmi_pm_ops = {
+-	SET_SYSTEM_SLEEP_PM_OPS(meson_dw_hdmi_pm_suspend,
+-				meson_dw_hdmi_pm_resume)
++	/*
++	 * Late and early: the display's own resume sets the mode again, and that has to come after
++	 * the reset in meson_dw_hdmi_init(). In the device trees of GX the display is listed first.
++	 */
++	SET_LATE_SYSTEM_SLEEP_PM_OPS(meson_dw_hdmi_pm_suspend,
++				     meson_dw_hdmi_pm_resume)
+ };
+ 
+ static const struct of_device_id meson_dw_hdmi_of_table[] = {

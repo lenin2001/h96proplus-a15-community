@@ -33,7 +33,7 @@ every plane. So do the whole pictures of four clips with a crop of 64 lines.
 
 ---
 diff --git a/drivers/staging/media/meson/vdec/codec_h264.c b/drivers/staging/media/meson/vdec/codec_h264.c
-index 7ae9e5dac..b0a1646d0 100644
+index 235753e7ae..9a58d32080 100644
 --- a/drivers/staging/media/meson/vdec/codec_h264.c
 +++ b/drivers/staging/media/meson/vdec/codec_h264.c
 @@ -288,9 +288,12 @@ static void codec_h264_resume(struct amvdec_session *sess)
@@ -70,7 +70,7 @@ index 7ae9e5dac..b0a1646d0 100644
  		frame_width, frame_height, crop_right, crop_bottom);
  
 diff --git a/drivers/staging/media/meson/vdec/codec_hevc.c b/drivers/staging/media/meson/vdec/codec_hevc.c
-index e31c5833a..6c52fd3f9 100644
+index e31c5833a9..6c52fd3f9a 100644
 --- a/drivers/staging/media/meson/vdec/codec_hevc.c
 +++ b/drivers/staging/media/meson/vdec/codec_hevc.c
 @@ -1435,6 +1435,15 @@ static int codec_hevc_process_rpm(struct codec_hevc *hevc)
@@ -90,7 +90,7 @@ index e31c5833a..6c52fd3f9 100644
  	    dst_height != hevc->dst_height ||
  	    lcu_size != hevc->lcu_size ||
 diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
-index 98d1f9676..04b186c4c 100644
+index 54f7d011fd..7ab807c5e1 100644
 --- a/drivers/staging/media/meson/vdec/vdec.c
 +++ b/drivers/staging/media/meson/vdec/vdec.c
 @@ -42,9 +42,17 @@ struct dummy_buf {
@@ -107,7 +107,7 @@ index 98d1f9676..04b186c4c 100644
 + */
  static u32 get_output_size(u32 width, u32 height)
  {
--	return ALIGN(width * height, SZ_64K);
+-	return ALIGN(ALIGN(width, 32) * ALIGN(height, 32), SZ_64K);
 +	return ALIGN(ALIGN(width, 32) * ALIGN(height, 64), SZ_64K);
  }
  
@@ -138,7 +138,7 @@ index 98d1f9676..04b186c4c 100644
  	sess->pixelaspect.denominator = 1;
  	atomic_set(&sess->esparser_queued_bufs, 0);
 diff --git a/drivers/staging/media/meson/vdec/vdec.h b/drivers/staging/media/meson/vdec/vdec.h
-index 3615b8ae9..ceee080cd 100644
+index 3615b8ae96..ceee080cd8 100644
 --- a/drivers/staging/media/meson/vdec/vdec.h
 +++ b/drivers/staging/media/meson/vdec/vdec.h
 @@ -243,6 +243,8 @@ enum amvdec_status {
@@ -161,7 +161,7 @@ index 3615b8ae9..ceee080cd 100644
  
  	u8 canvas_alloc[MAX_CANVAS];
 diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
-index eb4ca1315..b34814bdb 100644
+index eb4ca1315e..b34814bdb6 100644
 --- a/drivers/staging/media/meson/vdec/vdec_helpers.c
 +++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
 @@ -242,6 +242,49 @@ static int set_canvas_nv12m(struct amvdec_session *sess,
@@ -277,7 +277,7 @@ index eb4ca1315..b34814bdb 100644
  		/*
  		 * h96 04.09.2026: geometriya NE izmenilas' i CAPTURE-ochered'
 diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.h b/drivers/staging/media/meson/vdec/vdec_helpers.h
-index f3a6c7879..38c4af71e 100644
+index f3a6c7879c..38c4af71ea 100644
 --- a/drivers/staging/media/meson/vdec/vdec_helpers.h
 +++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
 @@ -18,6 +18,16 @@

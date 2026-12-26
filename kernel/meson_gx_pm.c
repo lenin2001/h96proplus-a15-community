@@ -27,6 +27,7 @@
 #include <linux/workqueue.h>
 #include <net/net_namespace.h>
 #include <uapi/linux/psci.h>
+#include <asm/arch_timer.h>
 #include <asm/suspend.h>
 
 #define MESON_SUSPEND_PARAM 0x0010000
@@ -62,6 +63,32 @@ static unsigned int auto_wake_s;
 module_param(auto_wake_s, uint, 0644);
 MODULE_PARM_DESC(auto_wake_s, "test: BL301 timer wake after N seconds of deep suspend (0 = off)");
 static void __iomem *meson_gx_ao_dbg2;
+
+/*
+ * h96 26.12.2026: BL301 leaves the reason of the wake-up in the upper four bits of
+ * AO_SEC_SD_CFG15; the vendor's kernel reads it there as well ("exit_reg" of its pm node).
+ */
+#define MESON_AO_SEC_SD_CFG15		0xc810023c
+static void __iomem *meson_gx_exit_reg;
+static unsigned int meson_gx_wake_reason;
+static unsigned int meson_gx_slept_ms;
+
+/*
+ * The first sleep after every start ended after 68 ms with the reason "power key" (measured
+ * 26.12.2026). This box has no such key: BL301 finds an interrupt of the key's pin that is left
+ * over from the start, and the pin is low. The screen went dark and came back, and the user had to
+ * press POWER once more. Such a wake-up is not worth waking Linux: sleep on. The key of the remote
+ * stays with BL301. A real key can wake the box as soon as it has slept for a second.
+ */
+#define MESON_WAKE_POWER_KEY		6
+#define MESON_FALSE_ALARM_MS		1000
+#define MESON_FALSE_ALARMS_MAX		3
+static unsigned int meson_gx_false_alarms;
+static const char * const meson_gx_wake_names[16] = {
+	"unknown", "charger", "remote", "RTC", "Bluetooth", "Wi-Fi", "power key", "timer",
+	"HDMI-CEC", "remote, other key", "Ethernet", "HDMI-CEC B", "Ethernet pin",
+	"13", "14", "15"
+};
 
 static struct input_dev *meson_gx_wake_input;
 static bool meson_gx_wake_input_ok;
@@ -144,13 +171,31 @@ static int meson_gx_suspend_finish(unsigned long arg)
 
 static int meson_gx_suspend_enter(suspend_state_t state)
 {
+	u64 begin;
 	int ret;
 
 	if (state != PM_SUSPEND_MEM)
 		return -EINVAL;
-	ret = cpu_suspend(MESON_SUSPEND_PARAM, meson_gx_suspend_finish);
-	if (!ret)
+	meson_gx_false_alarms = 0;
+	for (;;) {
+		begin = arch_timer_read_counter();
+		ret = cpu_suspend(MESON_SUSPEND_PARAM, meson_gx_suspend_finish);
+		if (ret)
+			break;
 		meson_gx_really_slept = true;
+		if (!meson_gx_exit_reg)
+			break;
+
+		/* the counter goes on while the box sleeps */
+		meson_gx_slept_ms = div_u64(arch_timer_read_counter() - begin,
+					    arch_timer_get_cntfrq() / 1000);
+		meson_gx_wake_reason = readl(meson_gx_exit_reg);
+		if (meson_gx_wake_reason >> 28 != MESON_WAKE_POWER_KEY ||
+		    meson_gx_slept_ms >= MESON_FALSE_ALARM_MS ||
+		    meson_gx_false_alarms == MESON_FALSE_ALARMS_MAX)
+			break;
+		meson_gx_false_alarms++;
+	}
 	return ret;
 }
 
@@ -191,6 +236,12 @@ static int meson_gx_pm_notify(struct notifier_block *nb, unsigned long action,
 			break;		/* aborted attempt: no wake event */
 		meson_gx_really_slept = false;
 		pr_info("h96 pm: resumed from deep suspend, reporting KEY_WAKEUP\n");
+		pr_info("h96 pm: woken by %s (0x%08x) after %u ms\n",
+			meson_gx_wake_names[meson_gx_wake_reason >> 28],
+			meson_gx_wake_reason, meson_gx_slept_ms);
+		if (meson_gx_false_alarms)
+			pr_info("h96 pm: %u false alarm(s) of a power key before that\n",
+				meson_gx_false_alarms);
 		if (meson_gx_wake_input_ok) {
 			input_report_key(meson_gx_wake_input, KEY_WAKEUP, 1);
 			input_sync(meson_gx_wake_input);
@@ -270,6 +321,7 @@ static int meson_gx_pm_probe(struct platform_device *pdev)
 		dev_warn(&pdev->dev, "h96: wake input unavailable\n");
 
 	meson_gx_ao_dbg2 = devm_ioremap(&pdev->dev, MESON_AO_DEBUG_REG2, 4);
+	meson_gx_exit_reg = devm_ioremap(&pdev->dev, MESON_AO_SEC_SD_CFG15, 4);
 
 	/*
 	 * Without the notifier the IR key handover cannot happen: then do not

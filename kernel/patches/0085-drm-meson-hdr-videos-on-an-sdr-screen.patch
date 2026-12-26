@@ -20,7 +20,7 @@ All the numbers come from tools/hdrtables/gen.py.
 
 ---
 diff --git a/drivers/gpu/drm/meson/Makefile b/drivers/gpu/drm/meson/Makefile
-index 43071bdbd..9a858ff10 100644
+index 43071bdbd4..9a858ff10b 100644
 --- a/drivers/gpu/drm/meson/Makefile
 +++ b/drivers/gpu/drm/meson/Makefile
 @@ -1,7 +1,7 @@
@@ -33,7 +33,7 @@ index 43071bdbd..9a858ff10 100644
  
  obj-$(CONFIG_DRM_MESON) += meson-drm.o
 diff --git a/drivers/gpu/drm/meson/meson_crtc.c b/drivers/gpu/drm/meson/meson_crtc.c
-index 696ed2a99..b1fceaa44 100644
+index d6dbeac5d3..559be43665 100644
 --- a/drivers/gpu/drm/meson/meson_crtc.c
 +++ b/drivers/gpu/drm/meson/meson_crtc.c
 @@ -19,6 +19,7 @@
@@ -105,7 +105,7 @@ index 696ed2a99..b1fceaa44 100644
  			meson_vpp_set_matrix(priv, MESON_VPP_MATRIX_VD1,
  					     priv->viu.vd1_matrix);
 diff --git a/drivers/gpu/drm/meson/meson_drv.h b/drivers/gpu/drm/meson/meson_drv.h
-index d03c434ff..21f72fce6 100644
+index d03c434ff8..21f72fce6f 100644
 --- a/drivers/gpu/drm/meson/meson_drv.h
 +++ b/drivers/gpu/drm/meson/meson_drv.h
 @@ -31,6 +31,7 @@ enum {
@@ -128,7 +128,7 @@ index d03c434ff..21f72fce6 100644
  		uint32_t vd1_if0_luma_x0;
 diff --git a/drivers/gpu/drm/meson/meson_hdr.c b/drivers/gpu/drm/meson/meson_hdr.c
 new file mode 100644
-index 000000000..48ee8a286
+index 0000000000..48ee8a2860
 --- /dev/null
 +++ b/drivers/gpu/drm/meson/meson_hdr.c
 @@ -0,0 +1,221 @@
@@ -355,7 +355,7 @@ index 000000000..48ee8a286
 +}
 diff --git a/drivers/gpu/drm/meson/meson_hdr.h b/drivers/gpu/drm/meson/meson_hdr.h
 new file mode 100644
-index 000000000..7f062f9d3
+index 0000000000..7f062f9d31
 --- /dev/null
 +++ b/drivers/gpu/drm/meson/meson_hdr.h
 @@ -0,0 +1,25 @@
@@ -385,7 +385,7 @@ index 000000000..7f062f9d3
 +
 +#endif /* __MESON_HDR_H */
 diff --git a/drivers/gpu/drm/meson/meson_overlay.c b/drivers/gpu/drm/meson/meson_overlay.c
-index 577bfebb4..4513046df 100644
+index 1229972dc5..092cb89932 100644
 --- a/drivers/gpu/drm/meson/meson_overlay.c
 +++ b/drivers/gpu/drm/meson/meson_overlay.c
 @@ -6,6 +6,7 @@
@@ -494,7 +494,7 @@ index 577bfebb4..4513046df 100644
  
  	/* Setup scaler params */
  	meson_overlay_setup_scaler_params(priv, plane, interlace_mode);
-@@ -874,13 +929,77 @@ static bool meson_overlay_format_mod_supported(struct drm_plane *plane,
+@@ -874,13 +929,76 @@ static bool meson_overlay_format_mod_supported(struct drm_plane *plane,
  	return false;
  }
  
@@ -505,17 +505,16 @@ index 577bfebb4..4513046df 100644
 +	kfree(to_meson_overlay_state(state));
 +}
 +
-+static void meson_overlay_reset(struct drm_plane *plane)
++static struct drm_plane_state *meson_overlay_create_state(struct drm_plane *plane)
 +{
-+	struct meson_overlay_state *state;
++	struct meson_overlay_state *state = kzalloc_obj(*state);
 +
-+	if (plane->state)
-+		meson_overlay_destroy_state(plane, plane->state);
-+	plane->state = NULL;
++	if (!state)
++		return ERR_PTR(-ENOMEM);
 +
-+	state = kzalloc(sizeof(*state), GFP_KERNEL);
-+	if (state)
-+		__drm_atomic_helper_plane_reset(plane, &state->base);
++	__drm_atomic_helper_plane_state_init(&state->base, plane);
++
++	return &state->base;
 +}
 +
 +static struct drm_plane_state *
@@ -564,10 +563,10 @@ index 577bfebb4..4513046df 100644
  	.update_plane		= drm_atomic_helper_update_plane,
  	.disable_plane		= drm_atomic_helper_disable_plane,
  	.destroy		= drm_plane_cleanup,
--	.reset			= drm_atomic_helper_plane_reset,
+-	.atomic_create_state = drm_atomic_helper_plane_create_state,
 -	.atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
 -	.atomic_destroy_state	= drm_atomic_helper_plane_destroy_state,
-+	.reset			= meson_overlay_reset,
++	.atomic_create_state = meson_overlay_create_state,
 +	.atomic_duplicate_state = meson_overlay_duplicate_state,
 +	.atomic_destroy_state	= meson_overlay_destroy_state,
 +	.atomic_set_property	= meson_overlay_set_property,
@@ -575,7 +574,7 @@ index 577bfebb4..4513046df 100644
  	.format_mod_supported   = meson_overlay_format_mod_supported,
  };
  
-@@ -939,12 +1058,26 @@ int meson_overlay_create(struct meson_drm *priv)
+@@ -938,12 +1056,26 @@ int meson_overlay_create(struct meson_drm *priv)
  	if (!meson_vpu_is_compatible(priv, VPU_COMPATIBLE_G12A))
  		drm_plane_create_color_properties(plane,
  						  BIT(DRM_COLOR_YCBCR_BT601) |
@@ -604,7 +603,7 @@ index 577bfebb4..4513046df 100644
  
  	DRM_DEBUG_DRIVER("\n");
 diff --git a/drivers/gpu/drm/meson/meson_registers.h b/drivers/gpu/drm/meson/meson_registers.h
-index 5e40106ed..f372ee9cc 100644
+index 5e40106eda..f372ee9cc9 100644
 --- a/drivers/gpu/drm/meson/meson_registers.h
 +++ b/drivers/gpu/drm/meson/meson_registers.h
 @@ -507,6 +507,8 @@
@@ -637,7 +636,7 @@ index 5e40106ed..f372ee9cc 100644
  #define OSD1_HDR2_CTRL 0x38a0
  #define OSD1_HDR2_CTRL_VDIN0_HDR2_TOP_EN       BIT(13)
 diff --git a/drivers/gpu/drm/meson/meson_viu.c b/drivers/gpu/drm/meson/meson_viu.c
-index 52c21e76b..147d9a571 100644
+index 52c21e76b8..147d9a571a 100644
 --- a/drivers/gpu/drm/meson/meson_viu.c
 +++ b/drivers/gpu/drm/meson/meson_viu.c
 @@ -12,6 +12,7 @@
@@ -705,7 +704,7 @@ index 52c21e76b..147d9a571 100644
  	if (meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXM) ||
  	    meson_vpu_is_compatible(priv, VPU_COMPATIBLE_GXL))
 diff --git a/drivers/gpu/drm/meson/meson_viu.h b/drivers/gpu/drm/meson/meson_viu.h
-index e4a2f24d7..74f5ce7d1 100644
+index e4a2f24d7c..74f5ce7d12 100644
 --- a/drivers/gpu/drm/meson/meson_viu.h
 +++ b/drivers/gpu/drm/meson/meson_viu.h
 @@ -62,6 +62,7 @@
@@ -717,7 +716,7 @@ index e4a2f24d7..74f5ce7d1 100644
  void meson_viu_g12a_enable_osd1_afbc(struct meson_drm *priv);
  void meson_viu_g12a_disable_osd1_afbc(struct meson_drm *priv);
 diff --git a/drivers/gpu/drm/meson/meson_vpp.c b/drivers/gpu/drm/meson/meson_vpp.c
-index d7d1c54fa..e4fd7027e 100644
+index d7d1c54fac..e4fd7027e6 100644
 --- a/drivers/gpu/drm/meson/meson_vpp.c
 +++ b/drivers/gpu/drm/meson/meson_vpp.c
 @@ -96,7 +96,9 @@ static void meson_vpp_write_vd_scaling_filter_coefs(struct meson_drm *priv,
@@ -741,7 +740,7 @@ index d7d1c54fa..e4fd7027e 100644
  	writel_bits_relaxed(VPP_MATRIX_SELECT, FIELD_PREP(VPP_MATRIX_SELECT, sel),
  			    priv->io_base + _REG(VPP_MATRIX_CTRL));
 diff --git a/drivers/gpu/drm/meson/meson_vpp.h b/drivers/gpu/drm/meson/meson_vpp.h
-index 8c5d47367..007fcd2f8 100644
+index 8c5d47367d..007fcd2f8d 100644
 --- a/drivers/gpu/drm/meson/meson_vpp.h
 +++ b/drivers/gpu/drm/meson/meson_vpp.h
 @@ -23,7 +23,9 @@ struct meson_vpp_matrix {

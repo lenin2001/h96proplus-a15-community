@@ -23,6 +23,18 @@ done
 [ -f "$K" ] && [ -f "$R" ] && [ -f "$B" ] && [ -n "$O" ] || usage
 [ ! -e "$O" ] || { echo "REFUSED: $O exists" >&2; exit 3; }
 [ "$(od -An -tx1 -N2 "$K" | tr -d ' \n')" = "1f8b" ] || { echo "kernel must be gzip (Image.gz)" >&2; exit 1; }
+# U-Boot unpacks the kernel to 0x1080000, and it runs there. The secure monitor of the processor (BL31)
+# lives at 0x5000000, so kernel and BSS together have 63.5 MiB. Linux 7.4 with all platforms of the arm64
+# defconfig needed 63.3. A kernel started with kexec goes to another address: such a test does not show it.
+python3 - "$K" <<'PY'
+import gzip, struct, sys
+image = gzip.open(sys.argv[1]).read()
+if image[56:60] != b"ARMd": sys.exit("this is not an arm64 Image")
+end = 0x1080000 + max(struct.unpack("<Q", image[16:24])[0], len(image))
+print("kernel ends at %#x, %.1f MiB below the secure monitor" % (end, (0x5000000 - end) / 2**20))
+if end > 0x5000000: sys.exit("REFUSED: the kernel would overwrite the secure monitor, switch off drivers")
+if len(image) > 61377024: print("NOTE: %d bytes unpacked. The largest kernel this U-Boot has started had 61377024" % len(image))
+PY
 PARTS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["kernel_cmdline_partitions"])' "$B")
 case "$PARTS" in blkdevparts=mmcblk[0-9]:*) ;; *) echo "board has no usable kernel_cmdline_partitions" >&2; exit 1 ;; esac
 

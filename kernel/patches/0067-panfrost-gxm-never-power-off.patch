@@ -13,29 +13,13 @@ helped. So the cores stay on. How much power that costs was not measured.
 Checked on the box: with it no fault at any start, without it in almost every one.
 
 ---
-diff --git a/drivers/gpu/drm/panfrost/panfrost_device.h b/drivers/gpu/drm/panfrost/panfrost_device.h
-index 9a16c397a..ed7d9c54b 100644
---- a/drivers/gpu/drm/panfrost/panfrost_device.h
-+++ b/drivers/gpu/drm/panfrost/panfrost_device.h
-@@ -57,9 +57,11 @@ enum panfrost_gpu_pm {
- /**
-  * enum panfrost_gpu_quirks - GPU optional quirks
-  * @GPU_QUIRK_FORCE_AARCH64_PGTABLE: Use AARCH64_4K page table format
-+ * @GPU_QUIRK_NO_POWER_OFF: Never power off shader cores, tiler and L2
-  */
- enum panfrost_gpu_quirks {
- 	GPU_QUIRK_FORCE_AARCH64_PGTABLE,
-+	GPU_QUIRK_NO_POWER_OFF,
- };
- 
- struct panfrost_features {
-diff --git a/drivers/gpu/drm/panfrost/panfrost_drv.c b/drivers/gpu/drm/panfrost/panfrost_drv.c
-index f83489146..b035066e1 100644
---- a/drivers/gpu/drm/panfrost/panfrost_drv.c
-+++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
-@@ -989,12 +989,16 @@ static int panfrost_probe(struct platform_device *pdev)
- 	}
- 
+diff --git a/drivers/gpu/drm/panfrost/panfrost_device.c b/drivers/gpu/drm/panfrost/panfrost_device.c
+index b2f2320f5d..62730e1737 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_device.c
++++ b/drivers/gpu/drm/panfrost/panfrost_device.c
+@@ -337,12 +337,16 @@ int panfrost_device_init(struct panfrost_device *pfdev)
+ 	 */
+ 	pm_runtime_get_noresume(pfdev->base.dev);
  	pm_runtime_set_active(pfdev->base.dev);
 +	/*
 +	 * Ahead of pm_runtime_enable(): setting the delay below already
@@ -52,7 +36,27 @@ index f83489146..b035066e1 100644
  
  	/*
  	 * Register the DRM device with the core and the connectors with
-@@ -1106,6 +1110,7 @@ static const struct panfrost_compatible amlogic_gxm_data = {
+diff --git a/drivers/gpu/drm/panfrost/panfrost_device.h b/drivers/gpu/drm/panfrost/panfrost_device.h
+index d9da20a016..3e9c3a666e 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_device.h
++++ b/drivers/gpu/drm/panfrost/panfrost_device.h
+@@ -57,9 +57,11 @@ enum panfrost_gpu_pm {
+ /**
+  * enum panfrost_gpu_quirks - GPU optional quirks
+  * @GPU_QUIRK_FORCE_AARCH64_PGTABLE: Use AARCH64_4K page table format
++ * @GPU_QUIRK_NO_POWER_OFF: Never power off shader cores, tiler and L2
+  */
+ enum panfrost_gpu_quirks {
+ 	GPU_QUIRK_FORCE_AARCH64_PGTABLE,
++	GPU_QUIRK_NO_POWER_OFF,
+ };
+ 
+ struct panfrost_features {
+diff --git a/drivers/gpu/drm/panfrost/panfrost_drv.c b/drivers/gpu/drm/panfrost/panfrost_drv.c
+index 2495a7730d..20c421bc9a 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_drv.c
++++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
+@@ -927,6 +927,7 @@ static const struct panfrost_compatible amlogic_gxm_data = {
  	.supply_names = default_supplies,
  	.vendor_quirk = panfrost_gpu_amlogic_quirk,
  	.pm_features = BIT(GPU_PM_RT_FORBID),
@@ -61,10 +65,10 @@ index f83489146..b035066e1 100644
  
  static const char * const mediatek_pm_domains[] = { "core0", "core1", "core2",
 diff --git a/drivers/gpu/drm/panfrost/panfrost_gpu.c b/drivers/gpu/drm/panfrost/panfrost_gpu.c
-index 7d555e63e..723838ab3 100644
+index 5c3fee65c9..f35f557d2e 100644
 --- a/drivers/gpu/drm/panfrost/panfrost_gpu.c
 +++ b/drivers/gpu/drm/panfrost/panfrost_gpu.c
-@@ -485,6 +485,16 @@ void panfrost_gpu_power_off(struct panfrost_device *pfdev)
+@@ -487,6 +487,16 @@ void panfrost_gpu_power_off(struct panfrost_device *pfdev)
  	int ret;
  	u32 val;
  

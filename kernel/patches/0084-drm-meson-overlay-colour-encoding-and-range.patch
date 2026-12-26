@@ -12,7 +12,7 @@ are there. Without them, or for BT.709 with limited range, nothing changes.
 
 ---
 diff --git a/drivers/gpu/drm/meson/meson_crtc.c b/drivers/gpu/drm/meson/meson_crtc.c
-index d70616da8..696ed2a99 100644
+index d1317ddcdf..d6dbeac5d3 100644
 --- a/drivers/gpu/drm/meson/meson_crtc.c
 +++ b/drivers/gpu/drm/meson/meson_crtc.c
 @@ -390,6 +390,12 @@ void meson_crtc_irq(struct meson_drm *priv)
@@ -29,7 +29,7 @@ index d70616da8..696ed2a99 100644
  		if (priv->viu.vd1_afbc) {
  			writel_relaxed(priv->viu.vd1_afbc_head_addr,
 diff --git a/drivers/gpu/drm/meson/meson_drv.h b/drivers/gpu/drm/meson/meson_drv.h
-index d403a5731..d03c434ff 100644
+index d403a5731c..d03c434ff8 100644
 --- a/drivers/gpu/drm/meson/meson_drv.h
 +++ b/drivers/gpu/drm/meson/meson_drv.h
 @@ -31,6 +31,8 @@ enum {
@@ -51,7 +51,7 @@ index d403a5731..d03c434ff 100644
  		uint32_t vd1_if0_gen_reg;
  		uint32_t vd1_if0_luma_x0;
 diff --git a/drivers/gpu/drm/meson/meson_overlay.c b/drivers/gpu/drm/meson/meson_overlay.c
-index 3c96b31a5..577bfebb4 100644
+index 0a00e687fa..1229972dc5 100644
 --- a/drivers/gpu/drm/meson/meson_overlay.c
 +++ b/drivers/gpu/drm/meson/meson_overlay.c
 @@ -10,6 +10,7 @@
@@ -103,7 +103,7 @@ index 3c96b31a5..577bfebb4 100644
 +}
 +
  static void meson_overlay_atomic_update(struct drm_plane *plane,
- 					struct drm_atomic_state *state)
+ 					struct drm_atomic_commit *state)
  {
 @@ -577,6 +614,8 @@ static void meson_overlay_atomic_update(struct drm_plane *plane,
  					    VD_ENABLE;
@@ -114,7 +114,7 @@ index 3c96b31a5..577bfebb4 100644
  	/* Setup scaler params */
  	meson_overlay_setup_scaler_params(priv, plane, interlace_mode);
  
-@@ -896,6 +935,16 @@ int meson_overlay_create(struct meson_drm *priv)
+@@ -895,6 +934,16 @@ int meson_overlay_create(struct meson_drm *priv)
  	/* For now, VD Overlay plane is always on the back */
  	drm_plane_create_zpos_immutable_property(plane, 0);
  
@@ -132,7 +132,7 @@ index 3c96b31a5..577bfebb4 100644
  
  	DRM_DEBUG_DRIVER("\n");
 diff --git a/drivers/gpu/drm/meson/meson_registers.h b/drivers/gpu/drm/meson/meson_registers.h
-index 3d73d00a1..5e40106ed 100644
+index 3d73d00a1f..5e40106eda 100644
 --- a/drivers/gpu/drm/meson/meson_registers.h
 +++ b/drivers/gpu/drm/meson/meson_registers.h
 @@ -492,6 +492,10 @@
@@ -157,7 +157,7 @@ index 3d73d00a1..5e40106ed 100644
  #define VPP_GAINOFF_CTRL0 0x1d6a
  #define VPP_GAINOFF_CTRL1 0x1d6b
 diff --git a/drivers/gpu/drm/meson/meson_viu.c b/drivers/gpu/drm/meson/meson_viu.c
-index cd399b0b7..52c21e76b 100644
+index cd399b0b71..52c21e76b8 100644
 --- a/drivers/gpu/drm/meson/meson_viu.c
 +++ b/drivers/gpu/drm/meson/meson_viu.c
 @@ -14,6 +14,7 @@
@@ -179,7 +179,7 @@ index cd399b0b7..52c21e76b 100644
 +	priv->viu.vd1_matrix_set = NULL;
  }
 diff --git a/drivers/gpu/drm/meson/meson_vpp.c b/drivers/gpu/drm/meson/meson_vpp.c
-index 5df1957c8..d7d1c54fa 100644
+index 5df1957c8e..d7d1c54fac 100644
 --- a/drivers/gpu/drm/meson/meson_vpp.c
 +++ b/drivers/gpu/drm/meson/meson_vpp.c
 @@ -6,6 +6,7 @@
@@ -243,7 +243,7 @@ index 5df1957c8..d7d1c54fa 100644
  {
  	/* set dummy data default YUV black */
 diff --git a/drivers/gpu/drm/meson/meson_vpp.h b/drivers/gpu/drm/meson/meson_vpp.h
-index b790042a1..8c5d47367 100644
+index b790042a16..8c5d47367d 100644
 --- a/drivers/gpu/drm/meson/meson_vpp.h
 +++ b/drivers/gpu/drm/meson/meson_vpp.h
 @@ -14,6 +14,18 @@ struct meson_drm;

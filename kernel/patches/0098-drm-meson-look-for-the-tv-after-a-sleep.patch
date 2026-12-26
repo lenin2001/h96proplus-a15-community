@@ -1,0 +1,30 @@
+From: Claude <noreply@anthropic.com>
+Subject: [PATCH 0098] drm/meson: look for the TV again after a sleep
+
+The hot plug interrupt of the HDMI transmitter tells when a TV comes or goes. During a sleep nobody
+hears it, and setting the transmitter up afterwards clears what is waiting. If the TV was off when the
+box went to sleep and has been switched on since, the box may go on believing that there is none.
+
+Let the helper send one hot plug event a second after the resume. User space then reads the connectors
+again. If nothing has changed, the composer does nothing.
+
+Found by reading, the case itself has not been seen on this box.
+
+---
+diff --git a/drivers/gpu/drm/meson/meson_drv.c b/drivers/gpu/drm/meson/meson_drv.c
+index 38bf2811d..ce7e22900 100644
+--- a/drivers/gpu/drm/meson/meson_drv.c
++++ b/drivers/gpu/drm/meson/meson_drv.c
+@@ -446,6 +446,12 @@ static int __maybe_unused meson_drv_pm_resume(struct device *dev)
+ 	if (priv->afbcd.ops)
+ 		priv->afbcd.ops->init(priv);
+ 
++	/*
++	 * A TV that was switched on or off during the sleep has raised its interrupt for nobody. This
++	 * makes the helper tell user space, a second later, to look at the connectors again.
++	 */
++	priv->drm->mode_config.delayed_event = true;
++
+ 	return drm_mode_config_helper_resume(priv->drm);
+ }
+ 

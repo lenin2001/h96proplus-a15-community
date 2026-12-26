@@ -1,8 +1,8 @@
 diff --git a/arch/arm64/boot/dts/amlogic/Makefile b/arch/arm64/boot/dts/amlogic/Makefile
-index 15f9c817e..820eb8c42 100644
+index 57bc440fa5..e64b2de7a3 100644
 --- a/arch/arm64/boot/dts/amlogic/Makefile
 +++ b/arch/arm64/boot/dts/amlogic/Makefile
-@@ -76,6 +76,7 @@ dtb-$(CONFIG_ARCH_MESON) += meson-gxm-khadas-vim2.dtb
+@@ -77,6 +77,7 @@ dtb-$(CONFIG_ARCH_MESON) += meson-gxm-khadas-vim2.dtb
  dtb-$(CONFIG_ARCH_MESON) += meson-gxm-mecool-kiii-pro.dtb
  dtb-$(CONFIG_ARCH_MESON) += meson-gxm-minix-neo-u9h.dtb
  dtb-$(CONFIG_ARCH_MESON) += meson-gxm-nexbox-a1.dtb
@@ -11,7 +11,7 @@ index 15f9c817e..820eb8c42 100644
  dtb-$(CONFIG_ARCH_MESON) += meson-gxm-q201.dtb
  dtb-$(CONFIG_ARCH_MESON) += meson-gxm-rbox-pro.dtb
 diff --git a/drivers/firmware/meson/Kconfig b/drivers/firmware/meson/Kconfig
-index 179f5d46d..80e94a2dc 100644
+index 179f5d46d8..80e94a2dc2 100644
 --- a/drivers/firmware/meson/Kconfig
 +++ b/drivers/firmware/meson/Kconfig
 @@ -9,3 +9,11 @@ config MESON_SM
@@ -27,57 +27,28 @@ index 179f5d46d..80e94a2dc 100644
 +	  Amlogic GX SoC deep suspend-to-RAM via non-standard PSCI
 +	  CPU_SUSPEND param handled by BL31 (h96).
 diff --git a/drivers/firmware/meson/Makefile b/drivers/firmware/meson/Makefile
-index c6c09483b..e7e6f26a5 100644
+index c6c09483b6..e7e6f26a5c 100644
 --- a/drivers/firmware/meson/Makefile
 +++ b/drivers/firmware/meson/Makefile
 @@ -1,2 +1,3 @@
  # SPDX-License-Identifier: GPL-2.0-only
  obj-$(CONFIG_MESON_SM) +=	meson_sm.o
 +obj-$(CONFIG_MESON_GX_PM) += meson_gx_pm.o
-diff --git a/drivers/gpu/drm/drm_crtc.c b/drivers/gpu/drm/drm_crtc.c
-index 63ead8ba6..1ed78ae4d 100644
---- a/drivers/gpu/drm/drm_crtc.c
-+++ b/drivers/gpu/drm/drm_crtc.c
-@@ -156,9 +156,19 @@ static void drm_crtc_crc_fini(struct drm_crtc *crtc)
+diff --git a/drivers/gpu/drm/panfrost/panfrost_device.c b/drivers/gpu/drm/panfrost/panfrost_device.c
+index 40eda3612f..b2f2320f5d 100644
+--- a/drivers/gpu/drm/panfrost/panfrost_device.c
++++ b/drivers/gpu/drm/panfrost/panfrost_device.c
+@@ -341,6 +341,8 @@ int panfrost_device_init(struct panfrost_device *pfdev)
+ 	pm_runtime_enable(pfdev->base.dev);
+ 	pm_runtime_set_autosuspend_delay(pfdev->base.dev, 50); /* ~3 frames */
+ 	pm_runtime_use_autosuspend(pfdev->base.dev);
++	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_FORBID))
++		pm_runtime_forbid(pfdev->base.dev);
  
- static const struct dma_fence_ops drm_crtc_fence_ops;
- 
-+/*
-+ * fence->ops is RCU-managed and gets swapped to the detached stub when the
-+ * fence signals.  A name query racing with that swap still dispatches here
-+ * (the caller sampled ops before the swap), so the old BUG_ON on a re-read
-+ * of fence->ops could fire on a perfectly healthy system: surfaceflinger
-+ * querying SYNC_IOC_FILE_INFO on an out-fence panicked the box 84 minutes
-+ * into a session.  The names are purely informational -- on a lost race
-+ * report static placeholders instead of dying.
-+ */
- static struct drm_crtc *fence_to_crtc(struct dma_fence *fence)
- {
--	BUG_ON(rcu_access_pointer(fence->ops) != &drm_crtc_fence_ops);
-+	if (rcu_access_pointer(fence->ops) != &drm_crtc_fence_ops)
-+		return NULL;
- 	return container_of(fence->extern_lock, struct drm_crtc, fence_lock);
- }
- 
-@@ -166,14 +176,14 @@ static const char *drm_crtc_fence_get_driver_name(struct dma_fence *fence)
- {
- 	struct drm_crtc *crtc = fence_to_crtc(fence);
- 
--	return crtc->dev->driver->name;
-+	return crtc ? crtc->dev->driver->name : "drm";
- }
- 
- static const char *drm_crtc_fence_get_timeline_name(struct dma_fence *fence)
- {
- 	struct drm_crtc *crtc = fence_to_crtc(fence);
- 
--	return crtc->timeline_name;
-+	return crtc ? crtc->timeline_name : "detached-timeline";
- }
- 
- static const struct dma_fence_ops drm_crtc_fence_ops = {
+ 	/*
+ 	 * Register the DRM device with the core and the connectors with
 diff --git a/drivers/gpu/drm/panfrost/panfrost_device.h b/drivers/gpu/drm/panfrost/panfrost_device.h
-index 0f3992412..9a16c397a 100644
+index 63452febb1..d9da20a016 100644
 --- a/drivers/gpu/drm/panfrost/panfrost_device.h
 +++ b/drivers/gpu/drm/panfrost/panfrost_device.h
 @@ -43,11 +43,15 @@ enum panfrost_drv_comp_bits {
@@ -98,19 +69,10 @@ index 0f3992412..9a16c397a 100644
  
  /**
 diff --git a/drivers/gpu/drm/panfrost/panfrost_drv.c b/drivers/gpu/drm/panfrost/panfrost_drv.c
-index 074c0995d..f83489146 100644
+index eeda113037..2495a7730d 100644
 --- a/drivers/gpu/drm/panfrost/panfrost_drv.c
 +++ b/drivers/gpu/drm/panfrost/panfrost_drv.c
-@@ -993,6 +993,8 @@ static int panfrost_probe(struct platform_device *pdev)
- 	pm_runtime_enable(pfdev->base.dev);
- 	pm_runtime_set_autosuspend_delay(pfdev->base.dev, 50); /* ~3 frames */
- 	pm_runtime_use_autosuspend(pfdev->base.dev);
-+	if (pfdev->comp->pm_features & BIT(GPU_PM_RT_FORBID))
-+		pm_runtime_forbid(pfdev->base.dev);
- 
- 	/*
- 	 * Register the DRM device with the core and the connectors with
-@@ -1091,6 +1093,21 @@ static const struct panfrost_compatible amlogic_data = {
+@@ -914,6 +914,21 @@ static const struct panfrost_compatible amlogic_data = {
  	.vendor_quirk = panfrost_gpu_amlogic_quirk,
  };
  
@@ -132,7 +94,7 @@ index 074c0995d..f83489146 100644
  static const char * const mediatek_pm_domains[] = { "core0", "core1", "core2",
  						    "core3", "core4" };
  /*
-@@ -1155,7 +1172,7 @@ static const struct panfrost_compatible mediatek_mt8370_data = {
+@@ -978,7 +993,7 @@ static const struct panfrost_compatible mediatek_mt8370_data = {
  static const struct of_device_id dt_match[] = {
  	/* Set first to probe before the generic compatibles */
  	{ .compatible = "amlogic,meson-gxm-mali",
@@ -140,9 +102,9 @@ index 074c0995d..f83489146 100644
 +	  .data = &amlogic_gxm_data, },
  	{ .compatible = "amlogic,meson-g12a-mali",
  	  .data = &amlogic_data, },
- 	{ .compatible = "renesas,r9a09g047-mali", .data = &default_pm_rt_data },
+ 	{ .compatible = "renesas,r9a08g046-mali", .data = &default_pm_rt_data },
 diff --git a/drivers/media/rc/meson-ir.c b/drivers/media/rc/meson-ir.c
-index 272ebb0d9..1934966ae 100644
+index 1db7ff0f60..9c935feb08 100644
 --- a/drivers/media/rc/meson-ir.c
 +++ b/drivers/media/rc/meson-ir.c
 @@ -12,11 +12,14 @@
@@ -313,7 +275,7 @@ index 272ebb0d9..1934966ae 100644
  		.compatible = "amlogic,meson-s4-ir",
  		.data = &meson_s4_ir_param,
 diff --git a/drivers/staging/media/meson/vdec/codec_h264.c b/drivers/staging/media/meson/vdec/codec_h264.c
-index 77d75ed2c..7ae9e5dac 100644
+index 4e4cfe64c9..235753e7ae 100644
 --- a/drivers/staging/media/meson/vdec/codec_h264.c
 +++ b/drivers/staging/media/meson/vdec/codec_h264.c
 @@ -342,6 +342,15 @@ static void codec_h264_src_change(struct amvdec_session *sess)
@@ -366,7 +328,7 @@ index 77d75ed2c..7ae9e5dac 100644
 +	.program_capture_buf = codec_h264_program_capture_buf,
  };
 diff --git a/drivers/staging/media/meson/vdec/codec_hevc.c b/drivers/staging/media/meson/vdec/codec_hevc.c
-index 3c32f0d2a..317bbf38e 100644
+index 3c32f0d2a5..317bbf38e3 100644
 --- a/drivers/staging/media/meson/vdec/codec_hevc.c
 +++ b/drivers/staging/media/meson/vdec/codec_hevc.c
 @@ -855,8 +855,7 @@ codec_hevc_set_sao(struct amvdec_session *sess, struct hevc_frame *frame)
@@ -380,7 +342,7 @@ index 3c32f0d2a..317bbf38e 100644
  		amvdec_write_dos(core, HEVC_SAO_C_START_ADDR, buf_u_v_paddr);
  		amvdec_write_dos(core, HEVC_SAO_Y_WPTR, buf_y_paddr);
 diff --git a/drivers/staging/media/meson/vdec/codec_hevc_common.c b/drivers/staging/media/meson/vdec/codec_hevc_common.c
-index 1c74b4837..8c72fc3bf 100644
+index 1c74b4837d..8c72fc3bf6 100644
 --- a/drivers/staging/media/meson/vdec/codec_hevc_common.c
 +++ b/drivers/staging/media/meson/vdec/codec_hevc_common.c
 @@ -94,7 +94,7 @@ static void codec_hevc_setup_buffers_gxbb(struct amvdec_session *sess,
@@ -457,7 +419,7 @@ index 1c74b4837..8c72fc3bf 100644
  
  	amvdec_write_dos(core, HEVCD_MPP_ANC2AXI_TBL_CONF_ADDR, 1);
 diff --git a/drivers/staging/media/meson/vdec/codec_hevc_common.h b/drivers/staging/media/meson/vdec/codec_hevc_common.h
-index 13f9f1d90..0cb525456 100644
+index 13f9f1d90a..0cb525456e 100644
 --- a/drivers/staging/media/meson/vdec/codec_hevc_common.h
 +++ b/drivers/staging/media/meson/vdec/codec_hevc_common.h
 @@ -9,6 +9,31 @@
@@ -493,7 +455,7 @@ index 13f9f1d90..0cb525456 100644
  #define PARSER_CMD_SKIP_CFG_1 0x1b14140f
  #define PARSER_CMD_SKIP_CFG_2 0x001b1910
 diff --git a/drivers/staging/media/meson/vdec/codec_vp9.c b/drivers/staging/media/meson/vdec/codec_vp9.c
-index 12c3bcd86..257e21afb 100644
+index 12c3bcd869..257e21afbc 100644
 --- a/drivers/staging/media/meson/vdec/codec_vp9.c
 +++ b/drivers/staging/media/meson/vdec/codec_vp9.c
 @@ -689,6 +689,29 @@ static void codec_vp9_flush_output(struct amvdec_session *sess)
@@ -917,7 +879,7 @@ index 12c3bcd86..257e21afb 100644
  
  	codec_vp9_process_lf(vp9);
 diff --git a/drivers/staging/media/meson/vdec/esparser.c b/drivers/staging/media/meson/vdec/esparser.c
-index 809eca9d8..f7f55c181 100644
+index 809eca9d86..f7f55c1813 100644
 --- a/drivers/staging/media/meson/vdec/esparser.c
 +++ b/drivers/staging/media/meson/vdec/esparser.c
 @@ -378,6 +378,11 @@ void esparser_queue_all_src(struct work_struct *work)
@@ -933,7 +895,7 @@ index 809eca9d8..f7f55c181 100644
  	 * Po specifikatsii V4L2_DEC_CMD_STOP obyazan snachala obrabotat
  	 * VSE prinyatye OUTPUT-bufery. Staryj break po should_stop
 diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
-index 928e0287e..aec6dfac9 100644
+index 7073478c98..40f8f51fd0 100644
 --- a/drivers/staging/media/meson/vdec/vdec.c
 +++ b/drivers/staging/media/meson/vdec/vdec.c
 @@ -23,6 +23,7 @@
@@ -1260,7 +1222,7 @@ index 928e0287e..aec6dfac9 100644
  	dst_vq->dev = sess->core->dev;
  	dst_vq->lock = &sess->lock;
  	return vb2_queue_init(dst_vq);
-@@ -1009,6 +1214,15 @@ static irqreturn_t vdec_isr(int irq, void *data)
+@@ -1011,6 +1216,15 @@ static irqreturn_t vdec_isr(int irq, void *data)
  	struct amvdec_core *core = data;
  	struct amvdec_session *sess = core->cur_sess;
  
@@ -1276,7 +1238,7 @@ index 928e0287e..aec6dfac9 100644
  	sess->last_irq_jiffies = get_jiffies_64();
  
  	return sess->fmt_out->codec_ops->isr(sess);
-@@ -1019,6 +1233,9 @@ static irqreturn_t vdec_threaded_isr(int irq, void *data)
+@@ -1021,6 +1235,9 @@ static irqreturn_t vdec_threaded_isr(int irq, void *data)
  	struct amvdec_core *core = data;
  	struct amvdec_session *sess = core->cur_sess;
  
@@ -1287,7 +1249,7 @@ index 928e0287e..aec6dfac9 100644
  }
  
 diff --git a/drivers/staging/media/meson/vdec/vdec.h b/drivers/staging/media/meson/vdec/vdec.h
-index bd761e61c..f261e0133 100644
+index bd761e61c5..f261e01332 100644
 --- a/drivers/staging/media/meson/vdec/vdec.h
 +++ b/drivers/staging/media/meson/vdec/vdec.h
 @@ -137,6 +137,14 @@ struct amvdec_codec_ops {
@@ -1336,7 +1298,7 @@ index bd761e61c..f261e0133 100644
  	enum amvdec_status status;
  	void *priv;
 diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.c b/drivers/staging/media/meson/vdec/vdec_helpers.c
-index e504e5aea..65a8a18bc 100644
+index e504e5aead..65a8a18bcb 100644
 --- a/drivers/staging/media/meson/vdec/vdec_helpers.c
 +++ b/drivers/staging/media/meson/vdec/vdec_helpers.c
 @@ -11,6 +11,14 @@
@@ -1677,7 +1639,7 @@ index e504e5aea..65a8a18bc 100644
  		sess->status = STATUS_NEEDS_RESUME;
  		sess->changed_format = 0;
 diff --git a/drivers/staging/media/meson/vdec/vdec_helpers.h b/drivers/staging/media/meson/vdec/vdec_helpers.h
-index 1a711679d..8811d7037 100644
+index 1a711679d2..8811d70373 100644
 --- a/drivers/staging/media/meson/vdec/vdec_helpers.h
 +++ b/drivers/staging/media/meson/vdec/vdec_helpers.h
 @@ -18,6 +18,14 @@
@@ -1696,7 +1658,7 @@ index 1a711679d..8811d7037 100644
  /* Helpers to read/write to the various IPs (DOS, PARSER) */
  u32 amvdec_read_dos(struct amvdec_core *core, u32 reg);
 diff --git a/drivers/staging/media/meson/vdec/vdec_platform.c b/drivers/staging/media/meson/vdec/vdec_platform.c
-index c25d8393f..a8d881eea 100644
+index c25d8393f3..a8d881eea6 100644
 --- a/drivers/staging/media/meson/vdec/vdec_platform.c
 +++ b/drivers/staging/media/meson/vdec/vdec_platform.c
 @@ -168,7 +168,7 @@ static const struct amvdec_format vdec_formats_gxm[] = {
@@ -1727,12 +1689,12 @@ index c25d8393f..a8d881eea 100644
  		.max_height = 2160,
  		.vdec_ops = &vdec_1_ops,
 diff --git a/drivers/watchdog/meson_gxbb_wdt.c b/drivers/watchdog/meson_gxbb_wdt.c
-index a48622d11..046ad39e8 100644
+index 7ee8632eba..b1da0508ab 100644
 --- a/drivers/watchdog/meson_gxbb_wdt.c
 +++ b/drivers/watchdog/meson_gxbb_wdt.c
-@@ -38,6 +38,10 @@ module_param(timeout, uint, 0);
+@@ -39,6 +39,10 @@ module_param(timeout, uint, 0);
  MODULE_PARM_DESC(timeout, "Watchdog heartbeat in seconds="
- 		 __MODULE_STRING(DEFAULT_TIMEOUT) ")");
+ 		 __stringify(DEFAULT_TIMEOUT) ")");
  
 +static bool start_at_probe;
 +module_param(start_at_probe, bool, 0);
@@ -1741,7 +1703,7 @@ index a48622d11..046ad39e8 100644
  struct meson_gxbb_wdt {
  	void __iomem *reg_base;
  	struct watchdog_device wdt_dev;
-@@ -201,6 +205,12 @@ static int meson_gxbb_wdt_probe(struct platform_device *pdev)
+@@ -205,6 +209,12 @@ static int meson_gxbb_wdt_probe(struct platform_device *pdev)
  		set_bit(WDOG_HW_RUNNING, &data->wdt_dev.status);
  		meson_gxbb_wdt_set_timeout(&data->wdt_dev,
  				GXBB_WDT_TCNT_SETUP_MASK / 1000);
@@ -1754,7 +1716,7 @@ index a48622d11..046ad39e8 100644
  	}
  
  	/* Setup with 1ms timebase */
-@@ -213,11 +223,28 @@ static int meson_gxbb_wdt_probe(struct platform_device *pdev)
+@@ -217,11 +227,28 @@ static int meson_gxbb_wdt_probe(struct platform_device *pdev)
  	writel(ctrl_reg, data->reg_base + GXBB_WDT_CTRL_REG);
  	meson_gxbb_wdt_set_timeout(&data->wdt_dev, data->wdt_dev.timeout);
  
