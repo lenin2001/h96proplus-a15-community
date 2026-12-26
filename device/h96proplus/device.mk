@@ -734,5 +734,7 @@ PRODUCT_COPY_FILES += \
 # Экранная клавиатура: берём ИЗ AOSP (packages/inputmethods/LeanbackIME,
 # targetSdk 33), а не стоковую 2015 года с targetSdk 23 — та ниже порога
 # Android 15 и собрана под давно изменившийся IME-контракт.
+# С 26.12.2026 она запасная. По умолчанию – LatinIME из базового продукта AOSP, пультом она
+# управляется с aosp-patches/0030 (выбирает её apply-max-performance.sh).
 PRODUCT_PACKAGES += \
     LeanbackIME

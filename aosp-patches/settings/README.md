@@ -126,3 +126,13 @@ in this Settings build will hit the same three.
 Measured afterwards on the box: the page opens with the slider focused, seven LEFT presses move
 it 100 → 94, OK opens the countdown, OK again stores `screen_size_percent=94`, and the value is
 still there after leaving the page.
+
+## 0003-settings-folded-header-without-a-touch-screen.patch
+
+**What it fixes.** On every page below the first one the tall header pushed the list down by its own
+height. A finger folds the header when it scrolls, the D-pad does not. So the last entries of each page
+stayed below the edge of the screen even when they had the focus: "Screen size", "Private DNS", "Build
+number". Without a touch screen the header is folded from the beginning.
+
+Checked on the box: Display, About, Network, All apps (together with `../0029`), each down to its last
+entry.

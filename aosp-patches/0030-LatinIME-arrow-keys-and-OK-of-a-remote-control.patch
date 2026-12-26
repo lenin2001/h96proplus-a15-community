@@ -1,0 +1,386 @@
+Subject: [PATCH 0030] LatinIME: arrow keys and OK of a remote control
+
+The keyboard of Android (AOSP) was made for fingers. On a TV box it appeared, but there was no way onto
+it without a mouse. The one for TVs, LeanbackIME, knows no other script than the Latin one.
+
+DOWN leads from the text field onto the keys, the selected one is blue. OK presses it, so shift, symbols,
+search and the language key work as well. UP from the first row leads back, BACK closes the keyboard. OK
+held on a letter turns it into the first letter of its popup, IE into IO in Cyrillic, or into its digit.
+Delete goes on deleting while OK is held.
+
+A touch as long as the key press would be wrong: with an infrared remote even a short press lasts 0.2 to
+0.4 s, and that already opens the popup.
+
+The end of a press belongs to whoever got its beginning, even if the keyboard has gone away meanwhile,
+for example with its own search key. Another key ends what a held OK would do to the letter.
+
+DOWN is taken from a real keyboard as well while the one on the screen is visible: the receivers of many
+remotes say that they are full keyboards, so the two cannot be told apart.
+---
+diff --git a/java/src/com/android/inputmethod/keyboard/MainKeyboardView.java b/java/src/com/android/inputmethod/keyboard/MainKeyboardView.java
+index fc8744e..86c776b 100644
+--- a/java/src/com/android/inputmethod/keyboard/MainKeyboardView.java
++++ b/java/src/com/android/inputmethod/keyboard/MainKeyboardView.java
+@@ -27,10 +27,12 @@ import android.graphics.Color;
+ import android.graphics.Paint;
+ import android.graphics.Paint.Align;
+ import android.graphics.Typeface;
++import android.os.SystemClock;
+ import android.preference.PreferenceManager;
+ import android.text.TextUtils;
+ import android.util.AttributeSet;
+ import android.util.Log;
++import android.view.KeyEvent;
+ import android.view.LayoutInflater;
+ import android.view.MotionEvent;
+ import android.view.View;
+@@ -60,6 +62,7 @@ import com.android.inputmethod.latin.settings.DebugSettings;
+ import com.android.inputmethod.latin.utils.LanguageOnSpacebarUtils;
+ import com.android.inputmethod.latin.utils.TypefaceUtils;
+ 
++import java.util.HashSet;
+ import java.util.Locale;
+ import java.util.WeakHashMap;
+ 
+@@ -362,6 +365,24 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
+         }
+     }
+ 
++    // The key that the remote control has selected, see DpadNavigator
++    private Key mSelectedKey;
++    private final Paint mSelectedKeyPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
++
++    Key getSelectedKey() {
++        return mSelectedKey;
++    }
++
++    void setSelectedKey(final Key key) {
++        if (key == mSelectedKey) {
++            return;
++        }
++        final Key previous = mSelectedKey;
++        mSelectedKey = key;
++        invalidateKey(previous);
++        invalidateKey(key);
++    }
++
+     public void setKeyboardActionListener(final KeyboardActionListener listener) {
+         mKeyboardActionListener = listener;
+         PointerTracker.setKeyboardActionListener(listener);
+@@ -388,6 +409,11 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
+      */
+     @Override
+     public void setKeyboard(final Keyboard keyboard) {
++        if (mSelectedKey != null) {
++            // Another layout, language or shift: stay at the same place.
++            mSelectedKey = DpadNavigator.nearestKey(keyboard,
++                    DpadNavigator.centerX(mSelectedKey), DpadNavigator.centerY(mSelectedKey));
++        }
+         // Remove any pending messages, except dismissing preview and key repeat.
+         mTimerHandler.cancelLongPressTimers();
+         super.setKeyboard(keyboard);
+@@ -807,6 +833,14 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
+         if (key.altCodeWhileTyping() && key.isEnabled()) {
+             params.mAnimAlpha = mAltCodeKeyWhileTypingAnimAlpha;
+         }
++        if (key == mSelectedKey) {
++            // Between the key and its label: light blue below dark letters, dark blue below white ones.
++            mSelectedKeyPaint.setColor(getKeyboard().mThemeId == KeyboardTheme.THEME_ID_LXX_LIGHT
++                    ? 0xFF7FB2FF : 0xFF2F6FD0);
++            final float inset = key.getHeight() * 0.05f;
++            canvas.drawRoundRect(inset, inset, key.getDrawWidth() - inset, key.getHeight() - inset,
++                    inset * 2, inset * 2, mSelectedKeyPaint);
++        }
+         super.onDrawKeyTopVisuals(key, canvas, paint, params);
+         final int code = key.getCode();
+         if (code == Constants.CODE_SPACE) {
+@@ -892,4 +926,241 @@ public final class MainKeyboardView extends KeyboardView implements DrawingProxy
+         super.deallocateMemory();
+         mDrawingPreviewPlacerView.deallocateMemory();
+     }
++
++    /**
++     * The arrow keys and OK of a remote control on the on-screen keyboard.
++     *
++     * DOWN leads onto the keyboard, UP from its first row back to the app, BACK closes it as ever. OK does
++     * what a short touch of the selected key does, so shift, symbols, enter and the language key need
++     * nothing of their own. A letter whose OK is held turns into the first letter of its popup, for example
++     * the Cyrillic IE into IO, or into its digit; delete goes on deleting.
++     *
++     * A touch as long as the key press would be wrong: with an infrared remote even a short press lasts
++     * 0.2 to 0.4 s, and that already opens the popup.
++     */
++    public static final class DpadNavigator {
++        private static final long HOLD_MS = 700;
++        private static final long REPEAT_MS = 90;
++
++        private final KeyboardSwitcher mSwitcher;
++        private final KeyboardActionListener mListener;
++        // Keys, by device, whose down was used here: the app must not see the rest of the press either.
++        private final HashSet<Long> mTaken = new HashSet<>();
++        // The OK that is held and the place of its key; null when there is nothing left to do for it.
++        private Long mHeldId;
++        private int mPressedX;
++        private int mPressedY;
++        private long mLastRepeat;
++
++        public DpadNavigator(final KeyboardSwitcher switcher, final KeyboardActionListener listener) {
++            mSwitcher = switcher;
++            mListener = listener;
++        }
++
++        /** Another text field, or the keyboard goes away. */
++        public void reset() {
++            mHeldId = null;
++            final MainKeyboardView view = mSwitcher.getMainKeyboardView();
++            if (view != null) {
++                view.setSelectedKey(null);
++            }
++        }
++
++        private static long idOf(final KeyEvent event) {
++            return ((long) event.getDeviceId() << 32) | event.getKeyCode();
++        }
++
++        /** Also to be called while the keyboard is hidden: it may have gone away under a held key. */
++        public boolean onKeyDown(final boolean shown, final int keyCode, final KeyEvent event) {
++            final long id = idOf(event);
++            if (event.getRepeatCount() == 0) {
++                // The end of the last press may have gone to another window. And whatever this one does to
++                // the text, an OK that is still held must not change the letter before the cursor any more.
++                mTaken.remove(id);
++                mHeldId = null;
++            }
++            final MainKeyboardView view = shown ? mSwitcher.getMainKeyboardView() : null;
++            final boolean handled = view != null && view.isShown() && view.getKeyboard() != null
++                    && handle(view, keyCode, event);
++            if (event.getRepeatCount() > 0) {
++                return mTaken.contains(id);
++            }
++            if (handled) {
++                mTaken.add(id);
++            }
++            return handled;
++        }
++
++        public boolean onKeyUp(final KeyEvent event) {
++            return mTaken.remove(idOf(event));
++        }
++
++        private boolean handle(final MainKeyboardView view, final int keyCode, final KeyEvent event) {
++            final Keyboard keyboard = view.getKeyboard();
++            final Key key = view.getSelectedKey();
++            if (event.getRepeatCount() > 0 && !mTaken.contains(idOf(event))) {
++                return false;  // this press began in the app
++            }
++            if (key == null) {
++                if (keyCode != KeyEvent.KEYCODE_DPAD_DOWN || event.getRepeatCount() > 0) {
++                    return false;
++                }
++                view.setSelectedKey(nearestKey(keyboard, keyboard.mOccupiedWidth / 2, 0));
++                return true;
++            }
++            switch (keyCode) {
++                case KeyEvent.KEYCODE_DPAD_DOWN:
++                    select(view, otherRow(keyboard, key, 1));
++                    return true;
++                case KeyEvent.KEYCODE_DPAD_UP:
++                    // null, that is back to the app, only with a new press and not while the key is held
++                    final Key above = otherRow(keyboard, key, -1);
++                    if (above != null || event.getRepeatCount() == 0) {
++                        view.setSelectedKey(above);
++                    }
++                    return true;
++                case KeyEvent.KEYCODE_DPAD_LEFT:
++                    select(view, sameRow(keyboard, key, -1));
++                    return true;
++                case KeyEvent.KEYCODE_DPAD_RIGHT:
++                    select(view, sameRow(keyboard, key, 1));
++                    return true;
++                case KeyEvent.KEYCODE_DPAD_CENTER:
++                case KeyEvent.KEYCODE_ENTER:
++                case KeyEvent.KEYCODE_NUMPAD_ENTER:
++                    if (event.getRepeatCount() == 0) {
++                        mHeldId = idOf(event);
++                        mPressedX = centerX(key);
++                        mPressedY = centerY(key);
++                        mLastRepeat = event.getEventTime();
++                        touch(view, key);
++                    } else if (mHeldId != null && mHeldId == idOf(event)
++                            && centerX(key) == mPressedX && centerY(key) == mPressedY) {
++                        hold(view, key, event);
++                    }
++                    return true;
++                default:
++                    return false;
++            }
++        }
++
++        private static void select(final MainKeyboardView view, final Key key) {
++            if (key != null) {
++                view.setSelectedKey(key);
++            }
++        }
++
++        private void hold(final MainKeyboardView view, final Key key, final KeyEvent event) {
++            if (key.getCode() == Constants.CODE_DELETE) {
++                if (event.getEventTime() - mLastRepeat >= REPEAT_MS) {
++                    mLastRepeat = event.getEventTime();
++                    touch(view, key);
++                }
++                return;
++            }
++            if (event.getEventTime() - event.getDownTime() < HOLD_MS) {
++                return;
++            }
++            mHeldId = null;
++            final MoreKeySpec[] popup = key.getMoreKeys();
++            if (popup == null || !Character.isLetter(key.getCode())) {
++                return;
++            }
++            MoreKeySpec other = null;
++            for (final MoreKeySpec spec : popup) {
++                if (spec.mCode > 0 && (other == null
++                        || (Character.isLetter(spec.mCode) && !Character.isLetter(other.mCode)))) {
++                    other = spec;
++                }
++            }
++            if (other != null) {
++                // The short touch has already written the letter itself.
++                code(Constants.CODE_DELETE);
++                code(other.mCode);
++            }
++        }
++
++        private void code(final int code) {
++            mListener.onPressKey(code, 0, true);
++            mListener.onCodeInput(code, Constants.NOT_A_COORDINATE, Constants.NOT_A_COORDINATE, false);
++            mListener.onReleaseKey(code, false);
++        }
++
++        private static void touch(final MainKeyboardView view, final Key key) {
++            final long now = SystemClock.uptimeMillis();
++            final float x = view.getPaddingLeft() + centerX(key);
++            final float y = view.getPaddingTop() + centerY(key);
++            final MotionEvent down = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, x, y, 0);
++            final MotionEvent up = MotionEvent.obtain(now, now + 1, MotionEvent.ACTION_UP, x, y, 0);
++            view.onTouchEvent(down);
++            view.onTouchEvent(up);
++            down.recycle();
++            up.recycle();
++        }
++
++        static int centerX(final Key key) {
++            return key.getX() + key.getWidth() / 2;
++        }
++
++        static int centerY(final Key key) {
++            return key.getY() + key.getHeight() / 2;
++        }
++
++        private static boolean isUsable(final Key key) {
++            return !key.isSpacer() && key.isEnabled() && key.getWidth() > 0 && key.getHeight() > 0;
++        }
++
++        /** The key closest to a point: also the place to go on at when the layout has changed. */
++        static Key nearestKey(final Keyboard keyboard, final int x, final int y) {
++            Key best = null;
++            long least = Long.MAX_VALUE;
++            for (final Key key : keyboard.getSortedKeys()) {
++                if (!isUsable(key)) {
++                    continue;
++                }
++                final long dx = Math.max(0, Math.max(key.getX() - x, x - key.getX() - key.getWidth()));
++                final long dy = Math.max(0, Math.max(key.getY() - y, y - key.getY() - key.getHeight()));
++                // rows first, columns second
++                final long distance = dy * 10000 + dx * 10 + (Math.abs(centerX(key) - x) > key.getWidth() / 2 ? 1 : 0);
++                if (distance < least) {
++                    least = distance;
++                    best = key;
++                }
++            }
++            return best;
++        }
++
++        /** The next key to the left or right, from the end of a row on to its other end. */
++        private static Key sameRow(final Keyboard keyboard, final Key from, final int direction) {
++            Key next = null;
++            Key end = null;
++            for (final Key key : keyboard.getSortedKeys()) {
++                if (!isUsable(key) || key == from || Math.abs(centerY(key) - centerY(from)) > from.getHeight() / 2) {
++                    continue;
++                }
++                final int d = (centerX(key) - centerX(from)) * direction;
++                if (d > 0 && (next == null || d < (centerX(next) - centerX(from)) * direction)) {
++                    next = key;
++                }
++                if (d < 0 && (end == null || d < (centerX(end) - centerX(from)) * direction)) {
++                    end = key;
++                }
++            }
++            return next != null ? next : end;
++        }
++
++        /** The key above or below, null if there is no such row. */
++        private static Key otherRow(final Keyboard keyboard, final Key from, final int direction) {
++            int rowY = 0;
++            boolean found = false;
++            for (final Key key : keyboard.getSortedKeys()) {
++                final int d = (centerY(key) - centerY(from)) * direction;
++                if (isUsable(key) && d > from.getHeight() / 2 && (!found || d < (rowY - centerY(from)) * direction)) {
++                    rowY = centerY(key);
++                    found = true;
++                }
++            }
++            return found ? nearestKey(keyboard, centerX(from), rowY) : null;
++        }
++    }
+ }
+diff --git a/java/src/com/android/inputmethod/latin/LatinIME.java b/java/src/com/android/inputmethod/latin/LatinIME.java
+index e68b43b..0689a80 100644
+--- a/java/src/com/android/inputmethod/latin/LatinIME.java
++++ b/java/src/com/android/inputmethod/latin/LatinIME.java
+@@ -923,6 +923,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+ 
+     @SuppressWarnings("deprecation")
+     void onStartInputViewInternal(final EditorInfo editorInfo, final boolean restarting) {
++        if (!restarting) {
++            mDpadNavigator.reset();
++        }
+         super.onStartInputView(editorInfo, restarting);
+ 
+         mDictionaryFacilitator.onStartInput();
+@@ -1101,6 +1104,7 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+     @Override
+     public void onWindowHidden() {
+         super.onWindowHidden();
++        mDpadNavigator.reset();
+         final MainKeyboardView mainKeyboardView = mKeyboardSwitcher.getMainKeyboardView();
+         if (mainKeyboardView != null) {
+             mainKeyboardView.closing();
+@@ -1783,8 +1787,15 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+     }
+ 
+     // Hooks for hardware keyboard
++    // A remote control instead of a finger
++    private final MainKeyboardView.DpadNavigator mDpadNavigator =
++            new MainKeyboardView.DpadNavigator(KeyboardSwitcher.getInstance(), this);
++
+     @Override
+     public boolean onKeyDown(final int keyCode, final KeyEvent keyEvent) {
++        if (mDpadNavigator.onKeyDown(isInputViewShown(), keyCode, keyEvent)) {
++            return true;
++        }
+         if (mEmojiAltPhysicalKeyDetector == null) {
+             mEmojiAltPhysicalKeyDetector = new EmojiAltPhysicalKeyDetector(
+                     getApplicationContext().getResources());
+@@ -1810,6 +1821,9 @@ public class LatinIME extends InputMethodService implements KeyboardActionListen
+ 
+     @Override
+     public boolean onKeyUp(final int keyCode, final KeyEvent keyEvent) {
++        if (mDpadNavigator.onKeyUp(keyEvent)) {
++            return true;
++        }
+         if (mEmojiAltPhysicalKeyDetector == null) {
+             mEmojiAltPhysicalKeyDetector = new EmojiAltPhysicalKeyDetector(
+                     getApplicationContext().getResources());

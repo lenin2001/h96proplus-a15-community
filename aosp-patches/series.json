@@ -240,7 +240,35 @@
       "apply_in": "packages/providers/DownloadProvider",
       "status": "active",
       "note": "2026-12-26; a job that never ended kept the box from sleeping"
+    },
+    {
+      "file": "settings/0003-settings-folded-header-without-a-touch-screen.patch",
+      "project": "packages/apps/Settings",
+      "apply_in": "packages/apps/Settings",
+      "status": "active",
+      "note": "2026-12-26, after settings/0002; the last entries of a page were below the edge of the screen"
+    },
+    {
+      "file": "0029-SettingsLib-let-the-D-pad-into-the-list-of-apps.patch",
+      "project": "frameworks/base",
+      "apply_in": "frameworks/base",
+      "status": "active",
+      "note": "2026-12-26, after 0015; belongs to the Settings app, which links this library"
+    },
+    {
+      "file": "0030-LatinIME-arrow-keys-and-OK-of-a-remote-control.patch",
+      "project": "packages/inputmethods/LatinIME",
+      "apply_in": "packages/inputmethods/LatinIME",
+      "status": "active",
+      "note": "2026-12-26; the default keyboard of the image since then (apply-max-performance.sh)"
+    },
+    {
+      "file": "0031-mesa3d-no-crash-when-a-window-gives-no-buffer.patch",
+      "project": "external/mesa3d",
+      "apply_in": "external/mesa3d",
+      "status": "active",
+      "note": "2026-12-26, after 0025; before build/build-mesa.sh, that builds this tree"
     }
   ],
-  "verification": "2026-10-10 against the maintainer's build tree (read-only): starting from android-15.0.0_r36, the overlay plus all 'active' patches plus 0003 reproduce every locally changed AOSP file byte for byte, except PhoneWindowManager.java, which differs by exactly the excluded patch 0012. A full AOSP build from these inputs was not run."
+  "verification": "2026-10-10 against the maintainer's build tree (read-only): starting from android-15.0.0_r36, the overlay plus all patches that were 'active' then plus 0003-soong-gomemlimit-passthrough reproduce every locally changed AOSP file byte for byte, except PhoneWindowManager.java, which differs by exactly the excluded patch 0012. A full AOSP build from these inputs ran on 2026-10-15 (DEVELOPMENT.md). The patches with a note of 2026-12 came later: each one was applied to the same tree (the two for Mesa to a copy of it), built on its own and tested on the box as a library, a service or an app update, except 0028, which belongs into the system partition and has not been on the box; a full build with them has not been run."
 }

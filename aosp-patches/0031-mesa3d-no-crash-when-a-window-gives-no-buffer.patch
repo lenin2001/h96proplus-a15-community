@@ -1,0 +1,50 @@
+Subject: [PATCH 0031] mesa3d: no crash when a window gives no buffer
+
+POWER was pressed while a 4K video played: instead of going to sleep Android started anew.
+system_server had crashed in the animation that switches the screen off. The animation asks for a
+buffer of its own, the video memory was used up, and the state tracker handed Panfrost the missing
+texture all the same, once to set the damage region of the new buffer and once more after the swap.
+
+Without a texture there is nothing to set. The animation then draws nothing, and the box goes to sleep.
+
+Seen once during a test with a kernel started from memory, which has 384 MiB of video memory and not
+1 GiB. Then provoked by taking all of it but one picture before POWER: without the patch system_server
+crashed, with it the box went to sleep, three times out of three.
+---
+diff --git a/src/gallium/frontends/dri/dri2.c b/src/gallium/frontends/dri/dri2.c
+index 6bea146..c3731c9 100644
+--- a/src/gallium/frontends/dri/dri2.c
++++ b/src/gallium/frontends/dri/dri2.c
+@@ -1958,9 +1958,12 @@ dri_set_damage_region(__DRIdrawable *dPriv, unsigned int nrects, int *rects)
+       else
+          resource = drawable->textures[ST_ATTACHMENT_BACK_LEFT];
+ 
+-      screen->set_damage_region(screen, resource,
+-                                drawable->num_damage_rects,
+-                                drawable->damage_rects);
++      /* h96 26.12.2026: the mask says that the texture was asked for, not that there is one, see
++       * dri_st_framebuffer_validate() */
++      if (resource)
++         screen->set_damage_region(screen, resource,
++                                   drawable->num_damage_rects,
++                                   drawable->damage_rects);
+    }
+ }
+ 
+diff --git a/src/gallium/frontends/dri/dri_drawable.c b/src/gallium/frontends/dri/dri_drawable.c
+index 68d31e6..11150a4 100644
+--- a/src/gallium/frontends/dri/dri_drawable.c
++++ b/src/gallium/frontends/dri/dri_drawable.c
+@@ -92,7 +92,12 @@ dri_st_framebuffer_validate(struct st_context *st,
+    /* Flush the pending set_damage_region request. */
+    struct pipe_screen *pscreen = screen->base.screen;
+ 
++   /* h96 26.12.2026: there is no texture if the window could not give a buffer, for example because the
++    * video memory is used up. Panfrost took it for granted, and system_server crashed in the animation
++    * that switches the screen off: Android started anew instead of going to sleep. Without the texture
++    * the state tracker draws nothing. */
+    if (new_mask & (1 << ST_ATTACHMENT_BACK_LEFT) &&
++       textures[ST_ATTACHMENT_BACK_LEFT] &&
+        pscreen->set_damage_region) {
+       struct pipe_resource *resource = textures[ST_ATTACHMENT_BACK_LEFT];
+ 

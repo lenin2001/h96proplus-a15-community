@@ -1,0 +1,18 @@
+diff --git a/src/com/android/settings/core/SettingsBaseActivity.java b/src/com/android/settings/core/SettingsBaseActivity.java
+index 491ca5c..8329d9e 100644
+--- a/src/com/android/settings/core/SettingsBaseActivity.java
++++ b/src/com/android/settings/core/SettingsBaseActivity.java
+@@ -140,6 +140,13 @@ public class SettingsBaseActivity extends FragmentActivity implements CategoryHa
+                                         .build()));
+             }
+             autoSetCollapsingToolbarLayoutScrolling();
++            if (mAppBarLayout != null && getResources().getConfiguration().touchscreen
++                    == Configuration.TOUCHSCREEN_NOTOUCH) {
++                // Without a touch screen nobody pushes the tall header together. It moves the list
++                // down by its height, and the last entries stay below the edge of the screen, also
++                // when the D-pad has them in focus.
++                mAppBarLayout.setExpanded(false /* expanded */, false /* animate */);
++            }
+         } else {
+             super.setContentView(R.layout.settings_base_layout);
+         }

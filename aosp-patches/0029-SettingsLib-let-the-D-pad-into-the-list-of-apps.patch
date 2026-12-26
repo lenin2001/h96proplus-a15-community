@@ -1,0 +1,45 @@
+Subject: [PATCH 0029] SettingsLib, Spa: let the D-pad into the list
+
+Settings, All apps: the arrow keys could not get to a single entry. DOWN moved the focus from the back
+button to the box around the list, and there it stayed. The box is focusable for touch screens, a tap
+beside the search field then closes the keyboard.
+
+Without a touch screen the box does not take the focus any more, and DOWN goes to the first entry.
+---
+diff --git a/packages/SettingsLib/Spa/spa/src/com/android/settingslib/spa/widget/scaffold/SearchScaffold.kt b/packages/SettingsLib/Spa/spa/src/com/android/settingslib/spa/widget/scaffold/SearchScaffold.kt
+index 4a7937a3c..d5cdd54c3 100644
+--- a/packages/SettingsLib/Spa/spa/src/com/android/settingslib/spa/widget/scaffold/SearchScaffold.kt
++++ b/packages/SettingsLib/Spa/spa/src/com/android/settingslib/spa/widget/scaffold/SearchScaffold.kt
+@@ -16,6 +16,7 @@
+ 
+ package com.android.settingslib.spa.widget.scaffold
+ 
++import android.content.res.Configuration
+ import androidx.activity.compose.BackHandler
+ import androidx.appcompat.R
+ import androidx.compose.foundation.focusable
+@@ -50,6 +51,7 @@ import androidx.compose.ui.focus.FocusRequester
+ import androidx.compose.ui.focus.focusRequester
+ import androidx.compose.ui.graphics.Color
+ import androidx.compose.ui.input.nestedscroll.nestedScroll
++import androidx.compose.ui.platform.LocalConfiguration
+ import androidx.compose.ui.res.stringResource
+ import androidx.compose.ui.text.input.ImeAction
+ import androidx.compose.ui.text.input.TextFieldValue
+@@ -96,11 +98,15 @@ fun SearchScaffold(
+         containerColor = MaterialTheme.colorScheme.settingsBackground,
+         contentWindowInsets = WindowInsets.safeDrawing,
+     ) { paddingValues ->
++        // Without a touch screen the box around the content must not take the focus: the D-pad gets
++        // onto it, but not from it to the entries inside.
++        val isDpadOnly = LocalConfiguration.current.touchscreen ==
++            Configuration.TOUCHSCREEN_NOTOUCH
+         Box(
+             Modifier
+                 .padding(paddingValues.horizontalValues())
+                 .padding(top = paddingValues.calculateTopPadding())
+-                .focusable()
++                .then(if (isDpadOnly) Modifier else Modifier.focusable())
+                 .fillMaxSize()
+         ) {
+             content(paddingValues.calculateBottomPadding()) {
