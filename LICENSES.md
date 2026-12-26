@@ -20,7 +20,7 @@
 | `aosp-overlay/external/v4l2_codec2/tests/c2_comp_intf/data/bear*` | тестовые ролики upstream, побайтно совпадают с AOSP `main` (проверено 2026-10-10) | как модуль |
 | `aosp-overlay/external/minigbm/` | ChromiumOS minigbm с изменениями | BSD-3-Clause (The Chromium OS Authors) |
 | `aosp-overlay/frameworks/av/…`, `aosp-overlay/hardware/interfaces/…`, `aosp-overlay/system/media/…` | AOSP с изменениями | Apache-2.0 |
-| `aosp-patches/*.patch` | изменения проектов AOSP | лицензия изменяемого проекта: Apache-2.0 (frameworks, build, system/core, packages/apps/Settings, drm_hwcomposer), BSD (minigbm, v4l2_codec2) |
+| `aosp-patches/*.patch` | изменения проектов AOSP | лицензия изменяемого проекта: Apache-2.0 (frameworks, build, system/core, packages/apps/Settings, packages/inputmethods/LatinIME, drm_hwcomposer), BSD (minigbm, v4l2_codec2), MIT (mesa3d) |
 | `launcher/gradle/wrapper/gradle-wrapper.jar` | Gradle 8.11.1; SHA-256 `2db75c40…48046` совпадает с официальным `gradle-8.11.1-wrapper.jar.sha256` | Apache-2.0 |
 | `kernel/firmware/ath10k/QCA9377/hw1.0/notice_ath10k_firmware-sdio-5.txt` | уведомление из linux-firmware, побайтно совпадает с тегом `20260916` | тексты третьих сторон, сохраняются без изменений |
 | `tools/dectest/fixtures/*.ymd5` | MD5 Y-плоскости кадров тестового ролика, снятые на приставке сопровождающего | Apache-2.0 |
@@ -29,7 +29,7 @@
 
 | Компонент | Почему нет в git | Как получить | Лицензия |
 |---|---|---|---|
-| Linux v7.1.13 | внешний исходник | `git clone --depth 1 --branch v7.1.13` stable-дерева kernel.org; коммит `81d3924095fd017e473332a9b6dd6dd0e3d9a59b` | GPL-2.0 |
+| Linux v7.4 | внешний исходник | `git clone --depth 1 --branch v7.4` stable-дерева kernel.org; коммит `87b69755cfd30f028f8f8822a7f1ea88036f7d88` | GPL-2.0 |
 | микрокод meson-vdec (`device/h96proplus/firmware/*.bin`) | бинарные блобы | `build/fetch-firmware.sh` (linux-firmware, тег `20260916`, сверка SHA-256) | `LICENSE.amlogic_vdec`: распространение разрешено для устройств на Amlogic, но не в составе ядра |
 | Wi-Fi QCA9377 (`kernel/firmware/ath10k/…/*.bin`) | бинарные блобы | `build/fetch-firmware.sh` | `LICENSE.QualcommAtheros_ath10k`: распространение в двоичном виде без изменений, только с чипами Qualcomm Atheros |
 | busybox для rescue | бинарный файл | `rescue/build-busybox.sh` (busybox 1.36.1, сверка SHA-256 архива) | GPL-2.0 |

@@ -17,8 +17,9 @@
 Как сверить приставку самому, сказано в [разделе 8](#8-как-сверить-приставку).
 
 **Обновление 26.12.2026.** Публичный установщик записал днём boot, vendor и обе записи DTB
-(ядро #115, vendor graft10, более быстрая шина Wi-Fi), а вечером ядро **#116** и vendor
-**graft11**. System, env и данные не менялись.
+(ядро #115, vendor graft10, более быстрая шина Wi-Fi), вечером ядро #116 и vendor graft11, а к ночи
+ядро **#118** на Linux 7.4 и vendor **graft12**. System и env не менялись. В /data обновлены
+«Настройки» и клавиатура (раздел 5).
 
 Чем эта приставка отличается от установки по [INSTALL.md](INSTALL.md), показывает
 [раздел 7](#7-что-из-этого-повторяет-публичная-установка). Коротко: ядро и DTB
@@ -58,20 +59,21 @@
   обезвреженной: `aml_autoscript` переименован, поэтому загрузчик её не
   запускает. Чтобы включить её снова, нужно переименовать файл и положить метку.
 
-## 2. boot: ядро #116
+## 2. boot: ядро #118
 
 | | |
 |---|---|
-| файл | `boot116.img` (boot image v0, 21647360 байт) |
-| SHA-256 | `febd86e749e9e7f6c86feb617867d9ec5cb420a30eb476de39ad6f50aa9578c6` |
-| ядро | сборка **#116** (`uname -v` начинается с `#116`), Linux 7.1.13 |
+| файл | `boot118.img` (boot image v0, 16869376 байт) |
+| SHA-256 | `cda6ef83743df11878705d7b47080b1931190f2cdb5e19e7c73d5e335ed7cc2a` |
+| ядро | сборка **#118** (`uname -v` начинается с `#118`), Linux 7.4 |
 | записан | 26.12.2026, `installer/h96install.py` |
 
 Ядро собрано из ряда [kernel/patches/series.json](kernel/patches/series.json), ramdisk
 взят из прежнего образа, а образ сделал `build/mkbootimg.sh`. Разделы vendor, system
 и data ядро получает строкой `blkdevparts` из командной строки.
 
-26.12 несколько часов стояло ядро #115 на Linux 7.1 (`boot115.img`, 21620736 байт,
+Вечером 26.12 почти пять часов стояло ядро #116 на Linux 7.1.13 (`boot116.img`, 21647360 байт,
+`febd86e749e9e7f6c86feb617867d9ec5cb420a30eb476de39ad6f50aa9578c6`), днём – #115 на Linux 7.1 (`boot115.img`, 21620736 байт,
 `fdb70e5857fa3617386c0ecc98694f7581e37f83f5d05b36a557b6ad5326a401`), с 25 по 26.12 – #114 (`boot114.img`, 21614592 байта, `5879225f9df29277…`), до него #112
 в образе `boot111r-gz-bd.img` (21616640 байт,
 `a7fac157d8f470abc5d3d5fc6652ab8badfad6875550bba936a6c2355e1b2114`, записан 25.09).
@@ -79,12 +81,12 @@
 #112 сверено побайтно: 30 из 30 файлов, а также `.config` и DTS
 ([kernel/README.md](kernel/README.md)).
 
-## 3. vendor: пересадки до graft11
+## 3. vendor: пересадки до graft12
 
 | | |
 |---|---|
-| файл | `vendor-graft11.img` (EROFS), 82 497 536 байт |
-| SHA-256 | `c52de7339ebbfd19c794a38f2439c7a085cc6065440fbad88dbdb65027c5fc34` |
+| файл | `vendor-graft12.img` (EROFS), 82 497 536 байт |
+| SHA-256 | `12a18f38951298823246c57408a039a1468912b4f10415fee017daf0e3a87463` |
 | записан | 26.12.2026, `installer/h96install.py` |
 
 Этот vendor не собирался из AOSP целиком. Его получили цепочкой пересадок:
@@ -98,6 +100,7 @@ SELinux. Основа — vendor от 12.09 (в нём включён Wi-Fi). П
 | graft9, 25.09 | `init.h96proplus.rc` со службой `h96-standby` и `etc/h96-standby.sh`. По POWER приставка уходит в глубокий сон и просыпается от пульта | [device/h96proplus](device/h96proplus/) |
 | graft10, 26.12 | 12 файлов: три библиотеки Codec2 (`358c15dc…`, `ac59b5d1…`, `0e979f6a…`), `media_codecs.xml`, композитор (APEX `86355a21…`), пять библиотек Mesa, `init.h96proplus.rc` и `bootwatchdog.sh` | [aosp-overlay/external/v4l2_codec2](aosp-overlay/external/v4l2_codec2), [aosp-patches](aosp-patches/series.json) `0022`–`0025`, `build/build-mesa.sh`, `device/h96proplus`. Оба файла init здесь длиннее публичных: на этой приставке остались строки прежней отладки |
 | graft11, 26.12 вечером | пять файлов: композитор (APEX `3ea38e28…`), две библиотеки Codec2 (`dfe0cefa…`, `37dea9b6…`), `fstab.emmc` и `init.h96proplus.rc`. Без монитора почти нет работы, вывод 4K по настройке, подкачка 1 ГиБ, реже закрываются программы. Служба `bootlogcat`, которая писала журнал на eMMC, больше не запускается | [aosp-patches](aosp-patches/series.json) `0026`, `0027`, оверлей `external/v4l2_codec2`, [device/h96proplus](device/h96proplus/). Прежний graft10: 82 493 440 байт, `15606f3b051915e86d22e974f456eb472684d12a897e39bfaabc424e6806888c` |
+| graft12, 26.12 к ночи | одна библиотека Mesa, `libgallium_dri.so` (`efaaf868…`): без видеопамяти Android не падает, а приставка засыпает | [aosp-patches](aosp-patches/series.json) `0031`, `build/build-mesa.sh`. Прежний graft11: 82 497 536 байт, `c52de7339ebbfd19c794a38f2439c7a085cc6065440fbad88dbdb65027c5fc34` |
 
 Публичная сборка собирает vendor из тех же исходников, а не пересадкой. Патчи
 `0020` и `0021` 10.10 нашлись в дереве сопровождающего неучтёнными. Попали ли
@@ -146,11 +149,18 @@ SELinux. Основа — vendor от 12.09 (в нём включён Wi-Fi). П
 
 **Обновление системного приложения «Настройки»** (`com.android.settings`):
 APK 27 632 660 байт, SHA-256
-`3803c6af18dc5aab33bc92c334855c36c46782cdd65ac1d940d6ac337ff0eded`.
-В нём фокус пульта на главной странице (`settings/0001`) и страница «Размер
-экрана» (`settings/0002`). Поставлено через `adb install -r -d` как обновление
+`9861707a3acf73121a6085144fd0e4a55c251f8edbe1a5a037af5be707d492f2`, с 26.12.
+В нём фокус пульта на главной странице (`settings/0001`), страница «Размер
+экрана» (`settings/0002`), свёрнутая шапка (`settings/0003`) и список приложений, по которому ходят
+стрелками (AOSP `0029`). До 26.12 стоял APK без двух последних, `3803c6af18dc5aab…`. Поставлено через `adb install -r -d` как обновление
 системного пакета. Перезапись system его не убирает, поэтому откат одного
 system неполный: нужна пара «system + этот APK».
+
+**Обновление системной клавиатуры** (`com.android.inputmethod.latin`, с 26.12): APK 20 449 525
+байт, SHA-256 `e7d7a0cb86e1d138ac0068e86fab5946b4ade60ffb1fb6709f4e49584e5aa459`. Стрелки и OK
+(AOSP `0030`), библиотека `libjni_latinime.so` внутри APK. Вернуть прежнюю – `pm uninstall
+com.android.inputmethod.latin`: удалится только обновление. В публичном образе эта клавиатура лежит в
+system, обновление не нужно.
 
 **Приложения** (прочитано с приставки 25.12.2026):
 
@@ -177,7 +187,7 @@ SmartTube Stable не установлен намеренно: у Beta и Stable
 | `global power_button_long_press` | `0` | долгое нажатие POWER ничего не делает. Иначе нажатие дольше 0,5 с считалось долгим, уходило в несуществующего «ассистента», и приставка не засыпала (26.09) | так в образе по умолчанию (оверлей `config_longPressOnPowerBehavior=0`) |
 | `global cached_apps_freezer` | `disabled` | заморозка кэшированных приложений останавливала прокси Альфы примерно через 110 с после старта внешнего плеера (23.09). Исключения для отдельного приложения в Android нет | образ ставит `disabled` при загрузке, если значение не задано (`apply-max-performance.sh`); `h96apps.py tune` делает то же |
 | список `deviceidle` | `+com.hd.videoboxalfa` | фоновая сеть для прокси Альфы (13.09) | `h96apps.py tune` |
-| `secure default_input_method` | LatinIME с русской раскладкой (25.12). В сентябре была LeanbackIME, в ней нет русских букв | выбор владельца | LeanbackIME, ставится один раз на чистом /data (`apply-max-performance.sh`); дальше выбирает пользователь. В скрипте на самой приставке (от 30.08) этого блока нет |
+| `secure default_input_method` | LatinIME, раскладки русская и английская (26.12), LeanbackIME выключена. В сентябре была LeanbackIME, в ней нет русских букв | выбор владельца | LatinIME (с 26.12.2026), ставится один раз на чистом /data (`apply-max-performance.sh`); дальше выбирает пользователь. В скрипте на самой приставке (от 30.08) этого блока нет |
 | `secure show_ime_with_hard_keyboard` | `1` (с 25.12) | USB-приёмник пульта считается клавиатурой, и Android прятал экранную: в поиске SmartTube её не было | образ ставит один раз на чистом /data; `h96apps.py tune` |
 | роль HOME | `com.klevico.monet` | единственный лаунчер в образе | `h96apps.py install` |
 | профиль видео SmartTube | 1080p 60fps avc (`files/app_prefs/video_player_data`, поле 9); в сентябре был 30fps | H.264 до 1080p60; без профиля SmartTube выбирает VP9 по заявке декодера | `h96apps.py install` ставит его же, пока пользователь не выбрал свой (с 29.11) |
@@ -195,8 +205,8 @@ SmartTube Stable не установлен намеренно: у Beta и Stable
 |---|---|---|
 | загрузчик и env | стоковые плюс две переменные env (`saveenv`) | те же две переменные пишет последний шаг `h96install.py install` с бэкапом и сверкой CRC (с 29.11, **на железе не проверено**); вручную через UART — запасной путь ([INSTALL.md, раздел 10](INSTALL.md)) |
 | DTB | `4acdf708…` | тот же DTS, тот же DTB |
-| ядро | #116 (с вечера 26.12) | #116, из того же ряда ([STATUS.md](STATUS.md)) |
-| vendor | пересадки до graft11 | чистая сборка из исходников, **на железе не запускалась** |
+| ядро | #118 (с позднего вечера 26.12) | #118, из того же ряда ([STATUS.md](STATUS.md)) |
+| vendor | пересадки до graft12 | чистая сборка из исходников, **на железе не запускалась** |
 | system | пересадки на частную базу, внутри Google и Monet | чистая сборка: без Google, в образе MovieLauncher, патчи «Настроек» внутри. **На железе не запускалась** |
 | загрузочная анимация | есть | та же: [tools/bootanim](tools/bootanim/README.md) делает zip, `device.mk` кладёт его в `/system/media` (с 29.11, проверено сборкой, на железе — нет) |
 | лаунчер | Monet 1.0.76 в `/system/app` | `apps/h96apps.py install` ставит закреплённый Monet 1.1.10 в /data и делает его домашним экраном. MovieLauncher из образа остаётся запасным |
@@ -238,11 +248,11 @@ adb -s <адрес>:5555 shell 'uname -v; getprop ro.build.fingerprint
 ```bash
 adb -s <адрес>:5555 root
 adb -s <адрес>:5555 shell 'dd if=/dev/block/mmcblk1 bs=1048576 skip=836 count=32 2>/dev/null |
-  head -c 21647360 | sha256sum'
-# ожидается febd86e749e9e7f6c86feb617867d9ec5cb420a30eb476de39ad6f50aa9578c6
+  head -c 16869376 | sha256sum'
+# ожидается cda6ef83743df11878705d7b47080b1931190f2cdb5e19e7c73d5e335ed7cc2a
 adb -s <адрес>:5555 shell 'dd if=/dev/block/mmcblk1 bs=1048576 skip=108 count=79 2>/dev/null |
   head -c 82497536 | sha256sum'
-# ожидается c52de7339ebbfd19c794a38f2439c7a085cc6065440fbad88dbdb65027c5fc34
+# ожидается 12a18f38951298823246c57408a039a1468912b4f10415fee017daf0e3a87463
 adb -s <адрес>:5555 shell 'for s in 40960 41216; do dd if=/dev/block/mmcblk1 bs=1024 skip=$s count=32 2>/dev/null |
   head -c 32428 | sha256sum; done'
 # ожидается дважды 4acdf708c66f8cc1699da3b0b98187b31c29de6c6343cc6829b667b0c28eac6a
