@@ -4,7 +4,7 @@
 
 | Часть | Что проверено при публикации | Чего не хватает |
 |---|---|---|
-| Ядро | ряд из [`kernel/patches/series.json`](kernel/patches/series.json) от чистого Linux v7.1 даёт дерево #112: 30/30 исходных файлов, DTS и `.config` побайтно совпадают; DTB равен установленному (см. [kernel/README.md](kernel/README.md)); с 25.12 на приставке сопровождающего стоят ядра из этого рецепта, сейчас #115 | — |
+| Ядро | ряд из [`kernel/patches/series.json`](kernel/patches/series.json) от чистого Linux v7.1.13 даёт дерево сборки #116; пока основой был v7.1, он давал дерево #112: 30/30 исходных файлов, DTS и `.config` побайтно совпадали (см. [kernel/README.md](kernel/README.md)); с 25.12 на приставке сопровождающего стоят ядра из этого рецепта, сейчас #116 | — |
 | Firmware | `build/fetch-firmware.sh` с закреплённого тега linux-firmware, все SHA-256 совпали | — |
 | Rescue и автоскрипт | busybox 1.36.1 собран рецептом со сверкой апплетов; `rescue.img` собирается и при повторной сборке побайтно тот же; файлы карты собираются; 26.12 rescue работал на приставке, запущенный из памяти | запуск с карты на железе не проверялся |
 | Установщик | 26.12 обновил приставку сопровождающего (boot, vendor, DTB); 52 теста на имитации eMMC, из них 13 — на запись env загрузчика; распознавание форматов образов проверено на выходе настоящих `abootimg`, `mkfs.erofs`, `dtc`, `img2simg` | первая установка на железе; env, записанный из Linux, настоящий загрузчик ещё не читал |
@@ -54,9 +54,9 @@ composer/DRM → HDMI. Ищите первую стадию, на которой
 ```bash
 sudo apt install build-essential gcc-aarch64-linux-gnu bc flex bison libssl-dev libelf-dev \
                  device-tree-compiler python3 git
-git clone --depth 1 --branch v7.1 \
+git clone --depth 1 --branch v7.1.13 \
     https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git linux
-build/prepare-kernel.sh linux          # отказ, если база не 8cd9520d35a6 или дерево грязное
+build/prepare-kernel.sh linux          # отказ, если база не 81d3924095fd или дерево грязное
 build/build-kernel.sh linux kout       # kout — новый, ещё не существующий каталог
 ```
 

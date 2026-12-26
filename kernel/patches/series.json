@@ -3,9 +3,10 @@
   "description": "Linux kernel for H96 Pro Plus (Amlogic S912/GXM): the ACTIVE series in application order, plus the status of every other file in kernel/patches. Applied by build/prepare-kernel.sh.",
   "base": {
     "repository": "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git",
-    "tag": "v7.1",
-    "tag_object": "b3f94b2b3f3e51ab880a51fc6510e1dafba654ed",
-    "commit": "8cd9520d35a6c38db6567e97dd93b1f11f185dc6"
+    "tag": "v7.1.13",
+    "tag_object": "5339a0e8215392097006985f1597d92c0b64bace",
+    "commit": "81d3924095fd017e473332a9b6dd6dd0e3d9a59b",
+    "note": "until build #115 the base was v7.1 (commit 8cd9520d35a6c38db6567e97dd93b1f11f185dc6); the byte-exact comparisons below were made with it. On v7.1.13 only 0072 had to be renewed: Linux had corrected the same leak in vdec_open by itself (99f3527bd). The 73 steps give the source tree that build #116 was made from"
   },
   "active": [
     {
@@ -520,7 +521,8 @@
     "#112": "#98 + 0042 + canonical meson_gx_pm + 0044 + 0046 = this series up to step 26 (image boot111r)",
     "#113": "#112 + AVC experiment knobs (0045 vdec1_hz, 0047 h264_vendor_init, 0048 vdec1_mcrcc_reset) - experimental image boot113r, not a baseline; these knobs were never published as patch files",
     "#114": "#112 + 0049..0055 (2026-12-25) = this series up to step 33",
-    "#115": "#114 + 0056..0095 and the faster Wi-Fi bus in the DTS (2026-12-26) = the whole series"
+    "#115": "#114 + 0056..0095 and the faster Wi-Fi bus in the DTS (2026-12-26) = the whole series",
+    "#116": "the same 73 steps on Linux v7.1.13 instead of v7.1 (2026-12-26)"
   },
   "not_applied": [
     {

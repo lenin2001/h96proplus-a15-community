@@ -29,7 +29,7 @@
 
 | Компонент | Почему нет в git | Как получить | Лицензия |
 |---|---|---|---|
-| Linux v7.1 | внешний исходник | `git clone --depth 1 --branch v7.1` stable-дерева kernel.org; коммит `8cd9520d35a6c38db6567e97dd93b1f11f185dc6` | GPL-2.0 |
+| Linux v7.1.13 | внешний исходник | `git clone --depth 1 --branch v7.1.13` stable-дерева kernel.org; коммит `81d3924095fd017e473332a9b6dd6dd0e3d9a59b` | GPL-2.0 |
 | микрокод meson-vdec (`device/h96proplus/firmware/*.bin`) | бинарные блобы | `build/fetch-firmware.sh` (linux-firmware, тег `20260916`, сверка SHA-256) | `LICENSE.amlogic_vdec`: распространение разрешено для устройств на Amlogic, но не в составе ядра |
 | Wi-Fi QCA9377 (`kernel/firmware/ath10k/…/*.bin`) | бинарные блобы | `build/fetch-firmware.sh` | `LICENSE.QualcommAtheros_ath10k`: распространение в двоичном виде без изменений, только с чипами Qualcomm Atheros |
 | busybox для rescue | бинарный файл | `rescue/build-busybox.sh` (busybox 1.36.1, сверка SHA-256 архива) | GPL-2.0 |

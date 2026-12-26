@@ -1,22 +1,22 @@
 #!/bin/bash
-# Prepare the H96 Pro Plus kernel source tree from a CLEAN Linux v7.1 checkout by applying the
+# Prepare the H96 Pro Plus kernel source tree from a CLEAN Linux v7.1.13 checkout by applying the
 # active series of kernel/patches/series.json in order. Each step is committed, so that the
 # result is inspectable with git log. Refuses on any other base or a dirty tree.
 #
-#   git clone --depth 1 --branch v7.1 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+#   git clone --depth 1 --branch v7.1.13 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
 #   build/prepare-kernel.sh /path/to/linux
 #
 # Then build with build/build-kernel.sh. Needs git and python3.
 set -euo pipefail
 REPO=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-KDIR=${1:?usage: $0 /path/to/clean/linux-v7.1}
+KDIR=${1:?usage: $0 /path/to/clean/linux-v7.1.13}
 SERIES="$REPO/kernel/patches/series.json"
 PDIR="$REPO/kernel/patches"
 cd "$KDIR"
 
 want=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["base"]["commit"])' "$SERIES")
 have=$(git rev-parse HEAD)
-[ "$have" = "$want" ] || { echo "REFUSED: $KDIR is at $have, the series needs $want (Linux v7.1)" >&2; exit 3; }
+[ "$have" = "$want" ] || { echo "REFUSED: $KDIR is at $have, the series needs $want (Linux v7.1.13)" >&2; exit 3; }
 [ -z "$(git status --porcelain)" ] || { echo "REFUSED: $KDIR has local changes" >&2; exit 3; }
 
 G="git -c user.name=h96-series -c user.email=h96-series@invalid -c commit.gpgsign=false"

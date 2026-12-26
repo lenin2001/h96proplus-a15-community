@@ -45,7 +45,7 @@ index 40b6e174d..a7ac3af9a 100644
  	kfree(hevc);
  	return ret;
 diff --git a/drivers/staging/media/meson/vdec/vdec.c b/drivers/staging/media/meson/vdec/vdec.c
-index 269e99e39..41f69fe20 100644
+index b9ffd12b0..73e3f395a 100644
 --- a/drivers/staging/media/meson/vdec/vdec.c
 +++ b/drivers/staging/media/meson/vdec/vdec.c
 @@ -607,6 +607,7 @@ static int vdec_queue_setup(struct vb2_queue *q, unsigned int *num_buffers,
@@ -307,25 +307,7 @@ index 269e99e39..41f69fe20 100644
  	return ret;
  }
  
-@@ -1574,7 +1630,7 @@ static int vdec_open(struct file *file)
- 
- 	ret = vdec_init_ctrls(sess);
- 	if (ret)
--		goto err_m2m_release;
-+		goto err_ctx_release;
- 
- 	sess->pixfmt_cap = formats[0].pixfmts_cap[0];
- 	sess->fmt_out = &formats[0];
-@@ -1602,6 +1658,8 @@ static int vdec_open(struct file *file)
- 
- 	return 0;
- 
-+err_ctx_release:
-+	v4l2_m2m_ctx_release(sess->m2m_ctx);
- err_m2m_release:
- 	v4l2_m2m_release(sess->m2m_dev);
- err_free_sess:
-@@ -1613,10 +1671,22 @@ static int vdec_close(struct file *file)
+@@ -1615,10 +1671,22 @@ static int vdec_close(struct file *file)
  {
  	struct amvdec_session *sess = file_to_amvdec_session(file);
  
