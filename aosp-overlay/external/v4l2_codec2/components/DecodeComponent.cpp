@@ -25,6 +25,7 @@
 #include <base/time/time.h>
 #include <cutils/properties.h>
 #include <log/log.h>
+#include <media/stagefright/foundation/ABitReader.h>
 #include <media/stagefright/foundation/ColorUtils.h>
 #include <utils/Trace.h>
 
@@ -37,6 +38,15 @@
 
 namespace android {
 namespace {
+
+// h96 25.12.2026: the framework gives a decoder about 24 packets at a time, and no new one before it
+// gets something back. H.264 and HEVC may keep 16 pictures to bring them into order.
+constexpr size_t kMaxReorderedPictures = 16;
+// 4K H.264 takes 30 ms per picture, and the first one may come after 16 others.
+constexpr ::base::TimeDelta kStarvationCheck = ::base::TimeDelta::FromMilliseconds(1500);
+// A stream without anything that looks like a key picture is decoded all the same after this many
+// packets.
+constexpr int kMaxSkippedPackets = 300;
 
 // Mask against 30 bits to avoid (undefined) wraparound on signed integer.
 int32_t frameIndexToBitstreamId(c2_cntr64_t frameIndex) {
@@ -89,6 +99,136 @@ bool parseCodedColorAspects(const C2ConstLinearBlock& input, std::optional<Video
     }
 
     return true;
+}
+
+// h96: a key picture of VP9 says what its colours are. Without that Android goes by the size: it takes
+// small videos for BT.601 and those in 4K for BT.2020, and most of them are BT.709.
+bool parseVp9ColorAspects(const uint8_t* data, size_t size,
+                          C2StreamColorAspectsInfo::input* codedAspects) {
+    ABitReader br(data, std::min<size_t>(size, 16));
+    uint32_t marker, low, high, bits, sync, space, full;
+    if (!br.getBitsGraceful(2, &marker) || marker != 2 || !br.getBitsGraceful(1, &low) ||
+        !br.getBitsGraceful(1, &high)) {
+        return false;
+    }
+    const uint32_t profile = high * 2 + low;
+    if (profile == 3 && !br.getBitsGraceful(1, &bits)) return false;
+    // show_existing_frame and frame_type have to be 0, then show_frame and error_resilient_mode
+    if (!br.getBitsGraceful(4, &bits) || (bits & 0xc) || !br.getBitsGraceful(24, &sync) ||
+        sync != 0x498342) {
+        return false;
+    }
+    if (profile >= 2 && !br.getBitsGraceful(1, &bits)) return false;  // 10 or 12 bits
+    if (!br.getBitsGraceful(3, &space) || !br.getBitsGraceful(1, &full)) return false;
+
+    switch (space) {
+    case 0:  // it does not say: what the player knows is taken then, or the size decides
+        codedAspects->primaries = C2Color::PRIMARIES_UNSPECIFIED;
+        codedAspects->matrix = C2Color::MATRIX_UNSPECIFIED;
+        break;
+    case 1:
+        codedAspects->primaries = C2Color::PRIMARIES_BT601_625;
+        codedAspects->matrix = C2Color::MATRIX_BT601;
+        break;
+    case 2:
+        codedAspects->primaries = C2Color::PRIMARIES_BT709;
+        codedAspects->matrix = C2Color::MATRIX_BT709;
+        break;
+    case 3:
+        codedAspects->primaries = C2Color::PRIMARIES_BT601_525;
+        codedAspects->matrix = C2Color::MATRIX_BT601;
+        break;
+    case 5:
+        codedAspects->primaries = C2Color::PRIMARIES_BT2020;
+        codedAspects->matrix = C2Color::MATRIX_BT2020;
+        break;
+    default:
+        return false;  // SMPTE 240M, RGB: nobody makes such videos
+    }
+    codedAspects->range = full ? C2Color::RANGE_FULL : C2Color::RANGE_LIMITED;
+    // HDR or not is only known to the container, that comes from the player
+    codedAspects->transfer = C2Color::TRANSFER_UNSPECIFIED;
+    return true;
+}
+
+// h96: finds the parameter sets in front of the first slice, start codes included. Empty if they
+// are not complete.
+std::vector<uint8_t> parameterSets(const uint8_t* data, size_t size, VideoCodec codec) {
+    const uint8_t* const end = data + size;
+    const uint8_t* first = nullptr;
+    const uint8_t* last = nullptr;
+    const unsigned all = codec == VideoCodec::HEVC ? 7 : 3;
+    unsigned seen = 0;
+
+    for (const uint8_t* p = data; p + 3 < end;) {
+        if (p[0] != 0 || p[1] != 0 || p[2] != 1) {
+            ++p;
+            continue;
+        }
+        const unsigned type = codec == VideoCodec::HEVC ? (p[3] >> 1) & 0x3f : p[3] & 0x1f;
+        const uint8_t* const code = p > data && p[-1] == 0 ? p - 1 : p;
+        unsigned bit = 0;
+        if (codec == VideoCodec::HEVC) {
+            if (type >= 32 && type <= 34) bit = 1u << (type - 32);  // VPS, SPS, PPS
+        } else if (type == 7 || type == 8) {
+            bit = 1u << (type - 7);  // SPS, PPS
+        }
+        if (bit) {
+            if (!first) first = code;
+            seen |= bit;
+        } else if (first) {
+            last = code;
+            break;
+        } else if (codec == VideoCodec::HEVC ? type < 32 : type >= 1 && type <= 5) {
+            break;  // a slice, the usual case
+        }
+        p += 3;
+    }
+    if (seen != all) return {};
+    return std::vector<uint8_t>(first, last ? last : end);
+}
+
+// h96: does this SEI contain a recovery point? With x264's --intra-refresh there are no key pictures.
+bool hasRecoveryPoint(const uint8_t* p, const uint8_t* end) {
+    while (p + 2 < end && !(p[0] == 0x80 && p[1] == 0)) {
+        unsigned type = 0, size = 0;
+        while (p < end && *p == 0xff) type += *p++;
+        if (p < end) type += *p++;
+        while (p < end && *p == 0xff) size += *p++;
+        if (p < end) size += *p++;
+        if (type == 6) return true;
+        if (size > static_cast<size_t>(end - p)) break;
+        p += size;
+    }
+    return false;
+}
+
+// h96: can decoding begin with this packet? Broadcast H.264 often has no IDR pictures, only I ones.
+bool isKeyPicture(const uint8_t* data, size_t size, VideoCodec codec) {
+    if (codec == VideoCodec::VP9) {
+        // frame_marker 10, profile, show_existing_frame, frame_type (0 is a key picture)
+        return size > 0 && (data[0] & 0xcc) == 0x80;
+    }
+    if (codec == VideoCodec::VP8) return size > 0 && !(data[0] & 1);
+    for (size_t i = 0; i + 4 < size; ++i) {
+        if (data[i] != 0 || data[i + 1] != 0 || data[i + 2] != 1) continue;
+        if (codec == VideoCodec::HEVC) {
+            const unsigned type = (data[i + 3] >> 1) & 0x3f;
+            if (type < 32) return type >= 16 && type <= 21;
+        } else {
+            const unsigned type = data[i + 3] & 0x1f;
+            if (type == 5) return true;
+            if (type == 6 && hasRecoveryPoint(data + i + 4, data + size)) return true;
+            if (type >= 1 && type <= 4) {
+                ABitReader br(data + i + 4, std::min<size_t>(size - i - 4, 16));
+                uint32_t firstMb, sliceType;
+                return NalParser::parseUE(&br, &firstMb) && NalParser::parseUE(&br, &sliceType) &&
+                       sliceType % 5 == 2;
+            }
+        }
+        i += 3;
+    }
+    return false;
 }
 
 bool isWorkDone(const C2Work& work) {
@@ -238,6 +378,9 @@ void DecodeComponent::stopTask() {
 
     reportAbandonedWorks();
     mIsDraining = false;
+    mRecovering = mHadPicture = mWatching = mCsdChanged = false;
+    waitForKeyPicture();
+    mRecoveries = 0;
     /* h96 18.09: RUNNING -> STOPPED - это граница СЕССИИ. Seek-flush обязан
      * сохранить серию (flushTask), stop - обязан её выбросить: CCodec
      * переиспользует ЭТОТ ЖЕ объект между stop()/configure()/start()
@@ -394,7 +537,7 @@ void DecodeComponent::pumpPendingWorks() {
         return;
     }
 
-    while (!mPendingWorks.empty() && !mIsDraining) {
+    while (!mPendingWorks.empty() && !mIsDraining && !mRecovering) {
         std::unique_ptr<C2Work> pendingWork(std::move(mPendingWorks.front()));
         mPendingWorks.pop();
 
@@ -406,8 +549,14 @@ void DecodeComponent::pumpPendingWorks() {
         ALOGV("Process C2Work bitstreamId=%d isCSDWork=%d, isEmptyWork=%d", bitstreamId, isCSDWork,
               isEmptyWork);
 
-        auto res = mWorksAtDecoder.insert(std::make_pair(bitstreamId, std::move(pendingWork)));
-        ALOGW_IF(!res.second, "We already inserted bitstreamId %d to decoder?", bitstreamId);
+        // h96: insert() had destroyed the work when the number was there already, and |work| was
+        // used below.
+        auto res = mWorksAtDecoder.try_emplace(bitstreamId, std::move(pendingWork));
+        if (!res.second) {
+            ALOGE("bitstreamId %d is at the decoder already", bitstreamId);
+            reportError(C2_CORRUPTED);
+            return;
+        }
 
         if (!isEmptyWork) {
             if (isCSDWork) {
@@ -418,13 +567,15 @@ void DecodeComponent::pumpPendingWorks() {
         }
 
         if (isEOSWork) {
-            mDecoder->drain(::base::BindOnce(&DecodeComponent::onDrainDone, mWeakThis));
+            mDecoder->drain(
+                    ::base::BindOnce(&DecodeComponent::onDrainDone, mWeakThis, ++mDrainId));
             mIsDraining = true;
         }
 
         // Directly report the empty CSD work as finished.
         if (isCSDWork && isEmptyWork) reportWorkIfFinished(bitstreamId);
     }
+    watchForStarvation();
 }
 
 void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* work) {
@@ -437,6 +588,8 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
         // https://www.webmproject.org/docs/container/#vp9-codec-feature-metadata-codecprivate.
         // The most of its content (profile, level, bit depth and chroma subsampling)
         // can be extracted directly from VP9 bitstream. Ignore CSD if it was passed.
+        // h96: without its input buffer, a work that has one is never finished.
+        mWorksAtDecoder[bitstreamId]->input.buffers.front().reset();
         reportWorkIfFinished(bitstreamId);
         return;
     } else if ((!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::H264) ||
@@ -444,23 +597,30 @@ void DecodeComponent::processCSDWork(const int32_t bitstreamId, const C2Work* wo
         // Try to parse color aspects from bitstream for CSD work of non-secure H264 codec or HEVC
         // codec (HEVC will only be CENCv3 which is parseable for secure).
         C2StreamColorAspectsInfo::input codedAspects = {0u};
-        if (parseCodedColorAspects(linearBlock, mIntfImpl->getVideoCodec(), &codedAspects)) {
-            std::vector<std::unique_ptr<C2SettingResult>> failures;
-            c2_status_t status = mIntfImpl->config({&codedAspects}, C2_MAY_BLOCK, &failures);
-            if (status != C2_OK) {
-                ALOGE("Failed to config color aspects to interface: %d", status);
-                reportError(status);
-                return;
-            }
-            // Record current frame index, color aspects should be updated only for output
-            // buffers whose frame indices are not less than this one.
-            mPendingColorAspectsChange = true;
-            mPendingColorAspectsChangeFrameIndex = work->input.ordinal.frameIndex.peeku();
+        if (parseCodedColorAspects(linearBlock, mIntfImpl->getVideoCodec(), &codedAspects) &&
+            !setCodedColorAspects(&codedAspects, *work)) {
+            return;
         }
         cacheCsd(linearBlock);
     }
 
     processWorkBuffer(bitstreamId, linearBlock);
+}
+
+bool DecodeComponent::setCodedColorAspects(C2StreamColorAspectsInfo::input* codedAspects,
+                                           const C2Work& work) {
+    std::vector<std::unique_ptr<C2SettingResult>> failures;
+    c2_status_t status = mIntfImpl->config({codedAspects}, C2_MAY_BLOCK, &failures);
+    if (status != C2_OK) {
+        ALOGE("Failed to config color aspects to interface: %d", status);
+        reportError(status);
+        return false;
+    }
+    // Record current frame index, color aspects should be updated only for output
+    // buffers whose frame indices are not less than this one.
+    mPendingColorAspectsChange = true;
+    mPendingColorAspectsChangeFrameIndex = work.input.ordinal.frameIndex.peeku();
+    return true;
 }
 
 void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work) {
@@ -469,6 +629,29 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
     ALOG_ASSERT(linearBlock.size() > 0u, "Input buffer of work(%d) is empty.", bitstreamId);
 
     mCsdRunOpen = false;  // h96: обычный кадр закрывает серию CSD -> следующий CSD начнёт новую
+    cacheInBandCsd(linearBlock);
+    if (mWaitForKey) {
+        C2ReadView view = linearBlock.map().get();
+        if (view.error() == C2_OK && view.data() && mSkipped < kMaxSkippedPackets &&
+            !isKeyPicture(view.data(), view.capacity(), *mIntfImpl->getVideoCodec())) {
+            ++mSkipped;
+            dropWork(bitstreamId);
+            return;
+        }
+        if (mSkipped) ALOGI("h96: %d packets in front of the first key picture", mSkipped);
+        mWaitForKey = false;
+        if (mCsdChanged) replayCsd();  // only now: the packets left out may have brought new ones
+    }
+    if (!mIsSecure && mIntfImpl->getVideoCodec() == VideoCodec::VP9) {
+        C2StreamColorAspectsInfo::input codedAspects = {0u};
+        C2ReadView view = linearBlock.map().get();
+        if (view.error() == C2_OK && view.data() &&
+            parseVp9ColorAspects(view.data(), view.capacity(), &codedAspects) &&
+            (!mVp9ColorAspects || *mVp9ColorAspects != codedAspects)) {
+            mVp9ColorAspects = std::make_unique<C2StreamColorAspectsInfo::input>(codedAspects);
+            if (!setCodedColorAspects(&codedAspects, *work)) return;
+        }
+    }
     processWorkBuffer(bitstreamId, linearBlock);
 }
 
@@ -498,6 +681,57 @@ void DecodeComponent::cacheCsd(const C2ConstLinearBlock& linearBlock) {
 /* Пересобирает |mCsdRunBlocks| из |mCsdRunBytes| в BASIC_LINEAR-пуле, которым
  * владеем мы. V4L2Decoder всё равно копирует байты в MMAP-буфер драйвера
  * (V4L2Decoder.cpp:532-544), так что любая линейная аллокация подходит. */
+void DecodeComponent::waitForKeyPicture() {
+    mWaitForKey = true;
+    mSkipped = 0;
+}
+
+void DecodeComponent::replayCsd() {
+    mCsdChanged = false;
+    /* h96 03.09 (H3): драйвер meson-vdec на flush делает полный teardown (прошивка,
+     * SPS/PPS теряются), а CCodec пересылает CSD только из flushedWork, которого мы не
+     * даём. Для DASH avc1/hvc1 (YouTube AVC) после seek приходили одни слайсы - ни
+     * кадров, ни SOURCE_CHANGE. Повторяем последний CSD первым же буфером. */
+    if (!mCsdRunBytes.empty() && (mIntfImpl->getVideoCodec() == VideoCodec::H264 ||
+                                  mIntfImpl->getVideoCodec() == VideoCodec::HEVC)) {
+        /* h96 16.09: повторяем ВСЮ серию CSD (SPS, потом PPS[, ...]) в исходном
+         * порядке. id = -2, -3, ... - отрицательные, никогда не совпадут с
+         * frameIndex настоящих AU. Это ровно стартовая последовательность,
+         * которую firmware принимает (два CSD-work -> src_change за ~5 мс). */
+        if (!buildCsdBlocks()) {
+            ALOGE("h96: CSD replay skipped, %zu blocks unavailable", mCsdRunBytes.size());
+        }
+        int32_t replayId = -2;
+        for (const C2ConstLinearBlock& csd : mCsdRunBlocks) {
+            mDecoder->decode(std::make_unique<ConstBitstreamBuffer>(replayId, csd,
+                                                                    csd.offset(), csd.size()),
+                             ::base::BindOnce([](VideoDecoder::DecodeStatus) {}));
+            ALOGV("h96: CSD replayed after flush id=%d size=%zu", replayId, csd.size());
+            --replayId;
+        }
+    }
+}
+
+// h96 25.12.2026: a player that changes the quality without a new decoder sends the parameter sets
+// of the new stream in front of its first picture. After a seek these are to be repeated, not those
+// the decoder was started with.
+void DecodeComponent::cacheInBandCsd(const C2ConstLinearBlock& linearBlock) {
+    const std::optional<VideoCodec> codec = mIntfImpl->getVideoCodec();
+    if (mIsSecure || (codec != VideoCodec::H264 && codec != VideoCodec::HEVC)) return;
+
+    C2ReadView view = linearBlock.map().get();
+    if (view.error() != C2_OK || !view.data()) return;
+    std::vector<uint8_t> sets = parameterSets(view.data(), view.capacity(), *codec);
+    if (sets.empty() || (mCsdRunBytes.size() == 1 && mCsdRunBytes[0] == sets)) return;
+
+    mCsdRunBytes.clear();
+    mCsdRunBytes.push_back(std::move(sets));
+    mCsdRunBlocks.clear();
+    buildCsdBlocks();
+    mCsdChanged = true;
+    ALOGI("h96: CSD cached from the stream, %zu bytes", mCsdRunBytes[0].size());
+}
+
 bool DecodeComponent::buildCsdBlocks() {
     if (mCsdRunBlocks.size() == mCsdRunBytes.size()) return true;
 
@@ -562,11 +796,13 @@ void DecodeComponent::onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStat
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
 
     auto it = mWorksAtDecoder.find(bitstreamId);
-    ALOG_ASSERT(it != mWorksAtDecoder.end());
+    if (it == mWorksAtDecoder.end()) return;  // h96: abandoned or dropped
     C2Work* work = it->second.get();
 
     switch (status) {
     case VideoDecoder::DecodeStatus::kAborted:
+        // h96: the decoder has not taken it yet, recoverTask() sends it again
+        if (mRecovering) return;
         work->input.buffers.front().reset();
         work->worklets.front()->output.flags = static_cast<C2FrameData::flags_t>(
                 work->worklets.front()->output.flags & C2FrameData::FLAG_DROP_FRAME);
@@ -585,7 +821,9 @@ void DecodeComponent::onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStat
 
         // CSD Work doesn't have output buffer, the corresponding onOutputFrameReady() won't be
         // called. Push the bitstreamId here.
-        if (work->input.flags & C2FrameData::FLAG_CODEC_CONFIG)
+        // h96: not with the end of the stream in it, reportEOSWork() does that
+        if ((work->input.flags & C2FrameData::FLAG_CODEC_CONFIG) &&
+            !(work->input.flags & C2FrameData::FLAG_END_OF_STREAM))
             mOutputBitstreamIds.push(bitstreamId);
 
         pumpReportWork();
@@ -600,11 +838,14 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
     const int32_t bitstreamId = frame->getBitstreamId();
     auto it = mWorksAtDecoder.find(bitstreamId);
     if (it == mWorksAtDecoder.end()) {
-        ALOGE("Work with bitstreamId=%d not found, already abandoned?", bitstreamId);
-        reportError(C2_CORRUPTED);
+        // h96: this ended the playback. One picture less is not that bad.
+        ALOGW("Work with bitstreamId=%d not found, picture dropped", bitstreamId);
         return;
     }
     C2Work* work = it->second.get();
+    mHadPicture = true;
+    ++mPictureCount;
+    mRecoveries = 0;
 
     C2ConstGraphicBlock constBlock = std::move(frame)->getGraphicBlock();
     std::shared_ptr<C2Buffer> buffer = C2Buffer::CreateGraphicBuffer(std::move(constBlock));
@@ -616,6 +857,21 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
     if (mCurrentColorAspects) {
         buffer->setInfo(mCurrentColorAspects);
     }
+    if (work->input.flags & C2FrameData::FLAG_END_OF_STREAM) {
+        // h96: with B pictures the last packet is not the last picture, but its work must be the
+        // last one. So the picture goes ahead in a work of its own.
+        std::unique_ptr<C2Work> ahead = std::make_unique<C2Work>();
+        ahead->input.ordinal = work->input.ordinal;
+        ahead->worklets.emplace_back(std::make_unique<C2Worklet>());
+        C2FrameData& output = ahead->worklets.front()->output;
+        output.flags = C2FrameData::FLAG_INCOMPLETE;
+        output.ordinal = work->input.ordinal;
+        output.buffers.emplace_back(std::move(buffer));
+        ahead->workletsProcessed = 1;
+        ahead->result = C2_OK;
+        reportWork(std::move(ahead));
+        return;
+    }
     work->worklets.front()->output.buffers.emplace_back(std::move(buffer));
 
     // Check no-show frame by timestamps for VP8/VP9 cases before reporting the current work.
@@ -626,6 +882,41 @@ void DecodeComponent::onOutputFrameReady(std::unique_ptr<VideoFrame> frame) {
 
     mOutputBitstreamIds.push(bitstreamId);
     pumpReportWork();
+}
+
+// h96 25.12.2026: a packet that is damaged, or lies before the first key picture, gives no picture.
+// Nobody tells us, so its work was never finished, and with 24 of them the player got no more
+// input and stood still for good. From outside such a packet looks like one whose picture has to
+// wait for later ones. So act only when nothing moves any more: the decoder has taken everything,
+// there is room for a picture, but none has come for a while.
+void DecodeComponent::watchForStarvation() {
+    ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
+
+    if (mWatching || mWorksAtDecoder.size() <= kMaxReorderedPictures) return;
+    mWatching = true;
+    mDecoderTaskRunner->PostDelayedTask(
+            FROM_HERE,
+            ::base::BindOnce(&DecodeComponent::checkForStarvation, mWeakThis, mPictureCount),
+            kStarvationCheck);
+}
+
+void DecodeComponent::checkForStarvation(uint64_t pictureCount) {
+    ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
+
+    mWatching = false;
+    if (mRecovering || mIsDraining || mWorksAtDecoder.size() <= kMaxReorderedPictures) return;
+    if (pictureCount == mPictureCount && mPendingWorks.empty() && mDecoder->isIdle()) {
+        // The newest ones may still be waiting for their turn, if there was a beginning at all.
+        const size_t keep = mHadPicture ? kMaxReorderedPictures : 0;
+        std::vector<int32_t> lost;
+        for (const auto& kv : mWorksAtDecoder) {
+            if (mWorksAtDecoder.size() - lost.size() <= keep) break;
+            lost.push_back(kv.first);
+        }
+        ALOGW("h96: %zu packets without a picture", lost.size());
+        for (const int32_t bitstreamId : lost) dropWork(bitstreamId);
+    }
+    watchForStarvation();
 }
 
 void DecodeComponent::detectNoShowFrameWorksAndReportIfFinished(
@@ -784,31 +1075,19 @@ void DecodeComponent::flushTask() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
 
-    mDecoder->flush();
+    if (mRecovering) {
+        // h96: recoverTask() would come too late, the works are needed for the callbacks of those
+        // packets that the decoder has not taken.
+        mRecovering = false;
+        if (!mDecoder->recover()) reportError(C2_CORRUPTED);
+    } else {
+        mDecoder->flush();
+    }
+    ++mDrainId;  // h96: onDrainDone() may be on its way already
     reportAbandonedWorks();
 
-    /* h96 03.09 (H3): драйвер meson-vdec на flush делает полный teardown (прошивка,
-     * SPS/PPS теряются), а CCodec пересылает CSD только из flushedWork, которого мы не
-     * даём. Для DASH avc1/hvc1 (YouTube AVC) после seek приходили одни слайсы - ни
-     * кадров, ни SOURCE_CHANGE. Повторяем последний CSD первым же буфером. */
-    if (!mCsdRunBytes.empty() && (mIntfImpl->getVideoCodec() == VideoCodec::H264 ||
-                                  mIntfImpl->getVideoCodec() == VideoCodec::HEVC)) {
-        /* h96 16.09: повторяем ВСЮ серию CSD (SPS, потом PPS[, ...]) в исходном
-         * порядке. id = -2, -3, ... - отрицательные, никогда не совпадут с
-         * frameIndex настоящих AU. Это ровно стартовая последовательность,
-         * которую firmware принимает (два CSD-work -> src_change за ~5 мс). */
-        if (!buildCsdBlocks()) {
-            ALOGE("h96: CSD replay skipped, %zu blocks unavailable", mCsdRunBytes.size());
-        }
-        int32_t replayId = -2;
-        for (const C2ConstLinearBlock& csd : mCsdRunBlocks) {
-            mDecoder->decode(std::make_unique<ConstBitstreamBuffer>(replayId, csd,
-                                                                    csd.offset(), csd.size()),
-                             ::base::BindOnce([](VideoDecoder::DecodeStatus) {}));
-            ALOGV("h96: CSD replayed after flush id=%d size=%zu", replayId, csd.size());
-            --replayId;
-        }
-    }
+    replayCsd();
+    waitForKeyPicture();
 
     // Pending EOS work will be abandoned here due to component flush if any.
     mIsDraining = false;
@@ -817,6 +1096,10 @@ void DecodeComponent::flushTask() {
 void DecodeComponent::reportAbandonedWorks() {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
+
+    // h96: these numbers belong to works that are gone now. One of them at the front held up all
+    // the others.
+    std::queue<int32_t>().swap(mOutputBitstreamIds);
 
     std::list<std::unique_ptr<C2Work>> abandonedWorks;
     while (!mPendingWorks.empty()) {
@@ -887,14 +1170,17 @@ void DecodeComponent::drainTask() {
 
     if (!mWorksAtDecoder.empty()) {
         ALOGV("Drain the pending works at the decoder.");
-        mDecoder->drain(::base::BindOnce(&DecodeComponent::onDrainDone, mWeakThis));
+        mDecoder->drain(::base::BindOnce(&DecodeComponent::onDrainDone, mWeakThis, ++mDrainId));
         mIsDraining = true;
     }
 }
 
-void DecodeComponent::onDrainDone(VideoDecoder::DecodeStatus status) {
+void DecodeComponent::onDrainDone(uint32_t id, VideoDecoder::DecodeStatus status) {
     ALOGV("%s(status=%s)", __func__, VideoDecoder::DecodeStatusToString(status));
     ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
+
+    // h96: from before a flush, its work is gone. It ended the playback, or the next stream.
+    if (id != mDrainId) return;
 
     switch (status) {
     case VideoDecoder::DecodeStatus::kAborted:
@@ -915,6 +1201,75 @@ void DecodeComponent::onDrainDone(VideoDecoder::DecodeStatus status) {
                 FROM_HERE, ::base::BindOnce(&DecodeComponent::pumpPendingWorks, mWeakThis));
         return;
     }
+}
+
+// h96 25.12.2026: the driver gives up when a stream is damaged badly, H.264 for a single wrong picture.
+// For most players an error is the end of the video. A software decoder shows a few bad pictures
+// and goes on, so do nearly the same: start again, and leave out what comes before the next key
+// picture.
+void DecodeComponent::onDecoderError() {
+    ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
+
+    if (mRecovering) return;  // recoverTask() is at it, and sees that it has failed
+    if (mComponentState.load() == ComponentState::ERROR) return;
+    // Without any picture so far it is probably not a damaged stream, but one we cannot decode.
+    if (mIsSecure || mRecoveries >= (mHadPicture ? 3 : 1)) {
+        reportError(C2_CORRUPTED);
+        return;
+    }
+    ++mRecoveries;
+    mRecovering = true;
+    // Not from here, the decoder is in the middle of something.
+    mDecoderTaskRunner->PostTask(FROM_HERE,
+                                 ::base::BindOnce(&DecodeComponent::recoverTask, mWeakThis));
+}
+
+void DecodeComponent::recoverTask() {
+    ALOG_ASSERT(mDecoderTaskRunner->RunsTasksInCurrentSequence());
+
+    if (!mRecovering) return;  // flushTask() was faster
+    const bool ok = mDecoder->recover();
+    mRecovering = false;
+    if (!ok) {
+        reportError(C2_CORRUPTED);
+        return;
+    }
+    waitForKeyPicture();
+    mCsdChanged = true;
+    std::queue<int32_t>().swap(mOutputBitstreamIds);
+
+    // What the decoder had not taken yet, and the end of the stream, go through it again. The
+    // pictures it had and has not given out are lost.
+    std::queue<std::unique_ptr<C2Work>> again;
+    std::vector<int32_t> lost;
+    for (auto it = mWorksAtDecoder.begin(); it != mWorksAtDecoder.end();) {
+        const C2FrameData& input = it->second->input;
+        if ((input.flags & C2FrameData::FLAG_END_OF_STREAM) ||
+            (!input.buffers.empty() && input.buffers.front() != nullptr)) {
+            again.push(std::move(it->second));
+            it = mWorksAtDecoder.erase(it);
+        } else {
+            lost.push_back((it++)->first);
+        }
+    }
+    ALOGW("h96: the stream is damaged, %zu packets lost, %zu again, from the next key picture on",
+          lost.size(), again.size());
+    for (; !mPendingWorks.empty(); mPendingWorks.pop()) again.push(std::move(mPendingWorks.front()));
+    mPendingWorks.swap(again);
+    for (const int32_t bitstreamId : lost) dropWork(bitstreamId);
+
+    ++mDrainId;
+    mIsDraining = false;
+    pumpPendingWorks();
+}
+
+void DecodeComponent::dropWork(int32_t bitstreamId) {
+    C2Work* work = mWorksAtDecoder[bitstreamId].get();
+    if (!work->input.buffers.empty()) work->input.buffers.front().reset();
+    if (work->worklets.front()->output.buffers.empty()) {
+        work->worklets.front()->output.flags = C2FrameData::FLAG_DROP_FRAME;
+    }
+    reportWorkIfFinished(bitstreamId);
 }
 
 void DecodeComponent::reportError(c2_status_t error) {

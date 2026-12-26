@@ -205,7 +205,8 @@ bool HEVCNalParser::locateSPS() {
 bool HEVCNalParser::locateIDR() {
     while (locateNextNal()) {
         if (length() == 0) continue;
-        if (type() != kIDRType) continue;
+        // h96: every picture that decoding can begin with: BLA, IDR and CRA (open GOP).
+        if (type() < 16 || type() > 21) continue;
         return true;
     }
 

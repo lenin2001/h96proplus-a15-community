@@ -8,8 +8,13 @@
 
 #include <v4l2_codec2/v4l2/V4L2Decoder.h>
 
+#include <drm/drm.h>
+#include <drm/drm_mode.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <vector>
@@ -17,6 +22,7 @@
 #include <base/bind.h>
 #include <base/files/scoped_file.h>
 #include <base/memory/ptr_util.h>
+#include <base/posix/eintr_wrapper.h>
 #include <log/log.h>
 #include <utils/Trace.h>
 
@@ -36,8 +42,63 @@ namespace {
 constexpr size_t kNumExtraOutputBuffers = 4;
 constexpr size_t kMaxReadyClientFrames = 3;
 
+constexpr uint32_t alignUp(uint32_t value, uint32_t alignment) {
+    return (value + alignment - 1) / alignment * alignment;
+}
+
+// The decoder's picture in memory that is one piece: rows of ALIGN(width, 64) bytes, the chroma
+// (U first) behind ALIGN(height, 32) rows of luma. The driver computes the same.
+constexpr size_t pictureStride(const ui::Size& size) {
+    return alignUp(size.width, 64);
+}
+constexpr size_t chromaOffset(const ui::Size& size) {
+    return pictureStride(size) * alignUp(size.height, 32);
+}
+
+constexpr bool isLarge(const ui::Size& size) {
+    return size.width * size.height > 1920 * 1088;
+}
+
+// The mode that the screen is in, nothing if it is off
+std::optional<ui::Size> screenSize() {
+    for (int n = 0; n < 4; ++n) {
+        const std::string name = "/dev/dri/card" + std::to_string(n);
+        const ::base::ScopedFD fd(HANDLE_EINTR(open(name.c_str(), O_RDWR | O_CLOEXEC)));
+        if (!fd.is_valid()) continue;
+        // Whoever opens it first becomes the master. That is for the composer.
+        ioctl(fd.get(), DRM_IOCTL_DROP_MASTER, 0);
+
+        uint32_t crtcs[8] = {};
+        struct drm_mode_card_res res = {};
+        res.crtc_id_ptr = reinterpret_cast<uintptr_t>(crtcs);
+        res.count_crtcs = std::size(crtcs);
+        if (HANDLE_EINTR(ioctl(fd.get(), DRM_IOCTL_MODE_GETRESOURCES, &res)) != 0) continue;
+        for (size_t i = 0; i < std::min<size_t>(res.count_crtcs, std::size(crtcs)); ++i) {
+            struct drm_mode_crtc crtc = {};
+            crtc.crtc_id = crtcs[i];
+            if (HANDLE_EINTR(ioctl(fd.get(), DRM_IOCTL_MODE_GETCRTC, &crtc)) == 0 &&
+                crtc.mode_valid && crtc.mode.hdisplay > 0 && crtc.mode.vdisplay > 0)
+                return ui::Size(crtc.mode.hdisplay, crtc.mode.vdisplay);
+        }
+    }
+    return std::nullopt;
+}
+
+size_t dmabufSize(int fd) {
+    struct stat sb {};
+    return fstat(fd, &sb) == 0 && sb.st_size > 0 ? static_cast<size_t>(sb.st_size) : 0;
+}
+
+bool sameDmabuf(int a, int b) {
+    struct stat sa {}, sb {};
+    return fstat(a, &sa) == 0 && fstat(b, &sb) == 0 && sa.st_dev == sb.st_dev &&
+           sa.st_ino == sb.st_ino;
+}
+
 bool waitForDRC(const C2ConstLinearBlock& input, std::optional<VideoCodec> codec) {
     C2ReadView view = input.map().get();
+    // h96: pumpDecodeRequest() reports it
+    if (view.error() != C2_OK || !view.data() || view.capacity() == 0) return false;
     const uint8_t* pos = view.data();
     // frame type takes the (2) position in first byte of VP9  uncompressed header
     const uint8_t kVP9FrameTypeMask = 0x4;
@@ -245,7 +306,7 @@ bool V4L2Decoder::setupInitialOutput() {
         return false;
     }
 
-    if (!startOutputQueue(1, V4L2_MEMORY_MMAP)) {
+    if (!startOutputQueue(1)) {
         ALOGE("Failed to start initialy output queue");
         return false;
     }
@@ -303,20 +364,90 @@ bool V4L2Decoder::setupMinimalOutputFormat() {
     return false;
 }
 
-bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory) {
+// h96 25.12.2026: normally the hardware decodes into buffers of the driver and the CPU copies
+// every picture into the buffer the surface has given us. Measured on this box: 1.2 GB/s with two
+// cores, 1.4 GB/s with four. That does for 1080p at 60 pictures per second, 4K stopped at 32. So
+// larger pictures are decoded straight into the buffers of the surface.
+//
+// VP9 and HEVC only: there the driver picks the buffer for every picture and knows which ones are
+// still needed. For H.264 the firmware does that, it wants the addresses of all buffers before it
+// starts, and at 4K it reaches only 30 pictures per second anyway, which the copy can do.
+bool V4L2Decoder::canOutputDirectly() const {
+    // 0: never. 1: pictures larger than 1080p. 2: whenever it is possible, for tests.
+    const int32_t mode = property_get_int32("debug.h96.direct", 1);
+    if (mode <= 0 || mDirectRefused) return false;
+    if (mCodec != VideoCodec::VP9 && mCodec != VideoCodec::HEVC) return false;
+    // A client that reads the pictures itself gets them from the cached copy much faster.
+    if (!mVideoFramePool || !mVideoFramePool->isForSurface()) return false;
+    if (mode == 1 && !isLarge(mStreamSize)) return false;
+    // The hardware aligns its rows to 32 bytes, gralloc to 64.
+    return alignUp(mCodedSize.width, 32) == pictureStride(mCodedSize);
+}
+
+// h96 26.12.2026: a screen with 1080 lines shows a 4K picture at half its size. The hardware can write
+// it like that at once, four pixels become one (kernel 0083). At the full size every picture costs
+// 12 MB for writing it and 8 more for the display, at 60 pictures per second 1.2 GB/s of the 4.6 that
+// the memory gives, and 4K60 from YouTube stutters. At half the size it is a third of that.
+//
+// Not if the screen would have to enlarge the picture again: 2560x1440 stays as it is.
+bool V4L2Decoder::halfIsEnough(const ui::Size& size) const {
+    // 0: never. 1: if the screen shows no more. 2: whenever it is possible, for tests.
+    const int32_t mode = property_get_int32("debug.h96.half", 1);
+    if (mode <= 0 || !isLarge(size)) return false;
+    if (mode > 1) return true;
+    const std::optional<ui::Size> screen = screenSize();
+    return screen && (size.width / 2 >= screen->width || size.height / 2 >= screen->height);
+}
+
+// Does the driver make pictures of |to| out of those of |from|? One that cannot do that either has no
+// selection at all, or takes the same size for both.
+bool V4L2Decoder::isScaled(const ui::Size& from, const ui::Size& to) const {
+    struct v4l2_selection crop = {}, compose = {};
+    crop.type = compose.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    crop.target = V4L2_SEL_TGT_CROP;
+    compose.target = V4L2_SEL_TGT_COMPOSE;
+    return mDevice->ioctl(VIDIOC_G_SELECTION, &crop) == 0 &&
+           mDevice->ioctl(VIDIOC_G_SELECTION, &compose) == 0 &&
+           ui::Size(crop.r.width, crop.r.height) == from &&
+           ui::Size(compose.r.width, compose.r.height) == to;
+}
+
+bool V4L2Decoder::layoutFits(VideoFrame* frame) const {
+    // The kernel accepts a buffer only if it could hold a plane as large as in S_FMT. For very
+    // small pictures that is more than the surface allocates. The driver writes both planes into
+    // the first one.
+    const std::vector<int>& fds = frame->getFDs();
+    if (fds.size() < 2 || !sameDmabuf(fds[0], fds[1]) ||
+        dmabufSize(fds[0]) < std::max(chromaOffset(mCodedSize) * 3 / 2, mCapturePlaneSize))
+        return false;
+
+    C2GraphicView view = frame->getMutableBlock()->map().get();
+    if (view.error() != C2_OK || !view.data()) return false;
+    const C2PlanarLayout layout = view.layout();
+    if (layout.type != C2PlanarLayout::TYPE_YUV || layout.numPlanes != 3) return false;
+    const int32_t stride = static_cast<int32_t>(pictureStride(mCodedSize));
+    for (uint32_t i = 0; i < 3; ++i) {
+        const C2PlaneInfo& p = layout.planes[i];
+        if (p.rowInc != stride || p.colInc != (i == 0 ? 1 : 2) || p.allocatedDepth != 8 ||
+            p.bitDepth != 8)
+            return false;
+    }
+    const uint8_t* const* data = view.data();
+    return data[1] == data[0] + chromaOffset(mCodedSize) && data[2] == data[1] + 1;
+}
+
+bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
-    if (memory != V4L2_MEMORY_MMAP) {
-        ALOGE("H96 zero-copy capture is disabled pending hardware validation.");
-        return false;
-    }
+
+    // The queue before the first resolution change, only there to report the end of the stream.
+    const bool initial = minOutputBuffersCount <= 1;
 
     const std::optional<struct v4l2_format> format = getFormatInfo();
-    std::optional<size_t> numOutputBuffers = getNumOutputBuffers();
-    if (!format || !numOutputBuffers) {
+    const std::optional<size_t> forDriver = getNumOutputBuffers();
+    if (!format || !forDriver) {
         return false;
     }
-    *numOutputBuffers = std::max(*numOutputBuffers, minOutputBuffersCount);
 
     // Release old mappings before REQBUFS(0) / S_FMT, including DRC frames
     // which are still waiting for a client block.
@@ -327,34 +458,74 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
     mDrainFailed = false;
     while (!mReadyClientFrames.empty()) mReadyClientFrames.pop();
     mFrameAtDevice.clear();
-    while (!mReuseFrameQueue.empty()) mReuseFrameQueue.pop();
-    mQuarantineBlocks.clear();
     mBlockIdToV4L2Id.clear();
     if (mOutputQueue->allocatedBuffersCount() > 0 &&
         !mOutputQueue->deallocateBuffers()) return false;
 
-    const ui::Size codedSize(format->fmt.pix_mp.width, format->fmt.pix_mp.height);
-    if (!setupOutputFormat(codedSize)) {
-        return false;
-    }
+    // The format may still be the half of the last time, the crop rectangle is always the stream.
+    struct v4l2_selection crop = {};
+    crop.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    crop.target = V4L2_SEL_TGT_CROP;
+    if (mDevice->ioctl(VIDIOC_G_SELECTION, &crop) == 0)
+        mStreamSize.set(crop.r.width, crop.r.height);
+    else
+        mStreamSize.set(format->fmt.pix_mp.width, format->fmt.pix_mp.height);
+    std::optional<struct v4l2_format> adjustedFormat;
+    size_t numOutputBuffers = 0;
+    // Only when it is done we know whether the driver can halve and who gets the pictures: then once
+    // more, at the full size.
+    for (bool half = !initial && halfIsEnough(mStreamSize);; half = false) {
+        const ui::Size size = half ? ui::Size(mStreamSize.width / 2 & ~1, mStreamSize.height / 2 & ~1)
+                                   : mStreamSize;
+        const bool set = setupOutputFormat(size);
+        if (half && (!set || !isScaled(mStreamSize, size))) continue;
+        if (!set) {
+            return false;
+        }
 
-    const std::optional<struct v4l2_format> adjustedFormat = getFormatInfo();
-    if (!adjustedFormat || adjustedFormat->fmt.pix_mp.pixelformat != Fourcc::NM12 ||
-        adjustedFormat->fmt.pix_mp.num_planes != 2) {
-        return false;
-    }
-    mCodedSize.set(adjustedFormat->fmt.pix_mp.width, adjustedFormat->fmt.pix_mp.height);
-    mVisibleRect = getVisibleRect(mCodedSize);
+        adjustedFormat = getFormatInfo();
+        if (!adjustedFormat || adjustedFormat->fmt.pix_mp.pixelformat != Fourcc::NM12 ||
+            adjustedFormat->fmt.pix_mp.num_planes != 2) {
+            return false;
+        }
+        mCodedSize.set(adjustedFormat->fmt.pix_mp.width, adjustedFormat->fmt.pix_mp.height);
+        mVisibleRect = getVisibleRect(mCodedSize);
 
-    ALOGI("Need %zu output buffers. coded size: %s, visible rect: %s", *numOutputBuffers,
-          toString(mCodedSize).c_str(), toString(mVisibleRect).c_str());
-    if (isEmpty(mCodedSize)) {
-        ALOGE("Failed to get resolution from V4L2 driver.");
-        return false;
-    }
+        // A 4K picture takes 12 MB. If the driver needs only a few of them for itself, because it
+        // keeps its references elsewhere (kernel 0082), 16 are enough for a smooth picture. The usual
+        // 22 would be 75 MB more, and this box has 2 GB.
+        constexpr size_t kEnoughLargeBuffers = 16;
+        const size_t forClient = isLarge(mCodedSize)
+                                         ? std::min(minOutputBuffersCount, kEnoughLargeBuffers)
+                                         : minOutputBuffersCount;
+        numOutputBuffers = std::max(*forDriver, forClient);
 
-    const size_t adjustedNumOutputBuffers =
-            mOutputQueue->allocateBuffers(*numOutputBuffers, memory);
+        ALOGI("Need %zu output buffers. coded size: %s, visible rect: %s%s", numOutputBuffers,
+              toString(mCodedSize).c_str(), toString(mVisibleRect).c_str(),
+              half ? ", h96: half the size of the stream" : "");
+        if (isEmpty(mCodedSize)) {
+            ALOGE("Failed to get resolution from V4L2 driver.");
+            return false;
+        }
+
+        if (!initial) {
+            // Always use flexible pixel 420 format YCBCR_420_888 in Android.
+            mVideoFramePool =
+                    mGetPoolCb.Run(mCodedSize, HalPixelFormat::YCBCR_420_888, numOutputBuffers);
+            if (!mVideoFramePool) {
+                ALOGE("Failed to get block pool with size: %s", toString(mCodedSize).c_str());
+                return false;
+            }
+            // An application that reads the pictures itself gets them as they are.
+            if (half && !mVideoFramePool->isForSurface()) continue;
+        }
+        break;
+    }
+    mUseDmabufOutput = !initial && canOutputDirectly();
+    mBuffersForDriver = *forDriver - kNumExtraOutputBuffers;
+
+    const size_t adjustedNumOutputBuffers = mOutputQueue->allocateBuffers(
+            numOutputBuffers, mUseDmabufOutput ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP);
     if (adjustedNumOutputBuffers == 0) {
         ALOGE("Failed to allocate output buffer.");
         return false;
@@ -364,19 +535,31 @@ bool V4L2Decoder::startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memor
 
     mCaptureStride = adjustedFormat->fmt.pix_mp.plane_fmt[0].bytesperline;
     mCaptureChromaStride = adjustedFormat->fmt.pix_mp.plane_fmt[1].bytesperline;
+    mCapturePlaneSize = adjustedFormat->fmt.pix_mp.plane_fmt[0].sizeimage;
 
     // h96 23.09: diagnostic capture; stays off unless debug.h96.cap is set (H96Capture.h).
     if (!mCap) mCap = std::make_unique<h96::FrameCapture>();
-    mCap->begin(minOutputBuffersCount <= 1 ? "initial" : "drc", mCodedSize.width,
+    mCap->begin(initial ? "initial" : "drc", mCodedSize.width,
                 mCodedSize.height, mVisibleRect.left, mVisibleRect.top, mVisibleRect.width(),
                 mVisibleRect.height());
 
-    mUseDmabufOutput = false;
+    if (mUseDmabufOutput) {
+        // The blocks of the surface follow one by one, see onVideoFrameReady(). The driver
+        // starts as soon as it has enough of them.
+        mSlotLastUse.assign(adjustedNumOutputBuffers, 0);
+        if (!mOutputQueue->streamon()) {
+            ALOGE("Failed to streamon the capture queue for direct output.");
+            return false;
+        }
+        ALOGI("h96: hardware decode straight into the surface (%zu buffers)",
+              adjustedNumOutputBuffers);
+        return true;
+    }
 
     /* h96: MMAP-выход стартовой фиктивной очереди (до SOURCE_CHANGE).
      * Один буфер оставляем свободным — start() берёт его под пробный
      * EOS (waitForDRC). */
-    size_t keepFree = (minOutputBuffersCount <= 1) ? 1 : 0;
+    size_t keepFree = initial ? 1 : 0;
     while (mOutputQueue->freeBuffersCount() > keepFree) {
         auto ob = mOutputQueue->getFreeBuffer();
         if (!ob) break;
@@ -475,6 +658,12 @@ void V4L2Decoder::pumpDecodeRequest() {
                 return;
             }
 
+            // h96: changeResolution() comes back here.
+            if (mChangePending) {
+                ALOGV("Wait for the new output buffers.");
+                return;
+            }
+
             // If output queue is not streaming, then device is unable to notify
             // whenever draining is finished. (EOS frame cannot be dequeued).
             // This is likely to happen in the event of that the first resolution
@@ -502,12 +691,11 @@ void V4L2Decoder::pumpDecodeRequest() {
                 return;
             }
 
+            mDrainCb = std::move(request.decodeCb);
             if (!sendV4L2DecoderCmd(false)) {
-                std::move(request.decodeCb).Run(VideoDecoder::DecodeStatus::kError);
                 onError();
                 return;
             }
-            mDrainCb = std::move(request.decodeCb);
             mDrainLastSeen = false;
             mDrainFailed = false;
             setState(State::Draining);
@@ -596,6 +784,10 @@ void V4L2Decoder::flush() {
     }
     mDrainLastSeen = false;
     mDrainFailed = false;
+    // h96: the driver forgets the new size too, it reports the one of the next picture again.
+    mChangePending = false;
+    // h96: and the key picture that announced the first size is gone.
+    mPendingDRC = false;
     if (mCap) mCap->noteFlush();
 
     // Streamoff both V4L2 queues to drop input and output buffers.
@@ -606,21 +798,6 @@ void V4L2Decoder::flush() {
         return;
     }
 
-    // Extract currently enqueued output picture buffers to be queued later first.
-    // See b/270003218 and b/297228544.
-    for (auto& [v4l2Id, frame] : mFrameAtDevice) {
-        // Find corresponding mapping block ID (DMABUF ID) to V4L2 buffer ID.
-        // The buffer was enqueued to device therefore such mapping have to exist.
-        auto blockIdIter =
-                std::find_if(mBlockIdToV4L2Id.begin(), mBlockIdToV4L2Id.end(),
-                             [v4l2Id = v4l2Id](const auto& el) { return el.second == v4l2Id; });
-
-        ALOG_ASSERT(blockIdIter != mBlockIdToV4L2Id.end());
-        size_t blockId = blockIdIter->first;
-        mReuseFrameQueue.push(std::make_pair(blockId, std::move(frame)));
-    }
-    mFrameAtDevice.clear();
-
     if (!mInputQueue->streamoff()) {
         onError();
         return;
@@ -630,10 +807,14 @@ void V4L2Decoder::flush() {
     // meson-vdec snapshot an incomplete pool (also after every seek).
     if (isOutputStreaming) {
         if (mUseDmabufOutput) {
-            /* h96 zero-copy: кадры, снятые с драйвера, лежат в
-             * mReuseFrameQueue — tryFetchVideoFrame() вернёт их в свои
-             * слоты (карта статична, физадреса совпадут с канвасами). */
-            tryFetchVideoFrame();
+            // The driver has let go of its blocks, but they are still ours: they go straight
+            // back, in the same V4L2 buffers. The others return when the client is done.
+            for (const auto& [slot, frame] : mFrameAtDevice) {
+                if (!queueBlock(slot)) {
+                    onError();
+                    return;
+                }
+            }
         } else {
             /* h96: MMAP — после streamoff все буферы свободны,
              * возвращаем полный список драйверу. */
@@ -672,6 +853,32 @@ void V4L2Decoder::flush() {
     setState(State::Idle);
 }
 
+bool V4L2Decoder::recover() {
+    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+
+    if (mState != State::Error) return false;
+    // The buffers could not be exchanged. That is not a matter of the stream.
+    if (!mOutputQueue->isStreaming()) return false;
+    // setState() never leaves this state, and flush() has nothing to do for an idle decoder.
+    mState = State::Decoding;
+    flush();
+    return mState == State::Idle;
+}
+
+bool V4L2Decoder::isIdle() const {
+    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+
+    if (mState != State::Decoding || mChangePending || !mDecodeRequests.empty() ||
+        mInputQueue->queuedBuffersCount() > 0)
+        return false;
+    // The decoder has all its buffers, and the surface has one for the next picture. Before the
+    // first picture there is no surface yet: the stream has not even told its size.
+    if (!mUseDmabufOutput)
+        return mDecodedMmapFrames.empty() && (!mReadyClientFrames.empty() || !mVideoFramePool);
+    // Here the driver keeps some of them for itself, it has said how many.
+    return mFrameAtDevice.size() > mBuffersForDriver;
+}
+
 void V4L2Decoder::serviceDeviceTask(bool event) {
     ATRACE_CALL();
     ALOGV("%s(event=%d) state=%s InputQueue(%s):%zu+%zu/%zu, OutputQueue(%s):%zu+%zu/%zu", __func__,
@@ -685,6 +892,9 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
     if (mState == State::Error) return;
+
+    // h96: first of all, because V4L2_BUF_FLAG_LAST means something else from now on.
+    if (event && dequeueResolutionChangeEvent()) mChangePending = true;
 
     // Dequeue output and input queue.
     bool inputDequeued = false;
@@ -731,7 +941,10 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
         const int32_t bitstreamId = static_cast<int32_t>(dequeuedBuffer->getTimeStamp().tv_sec);
         const size_t bytesUsed = dequeuedBuffer->getPlaneBytesUsed(0);
         const bool isLast = dequeuedBuffer->isLast();
-        if (mDrainCb && isLast) {
+        // h96: this task may be older than the change of size that LAST belongs to.
+        if (isLast && !mChangePending && dequeueResolutionChangeEvent()) mChangePending = true;
+        // h96: with a change ahead it is the last picture of the old size, not of the stream.
+        if (mDrainCb && isLast && !mChangePending) {
             mDrainLastSeen = true;
             /* h96: LAST+ERROR = драйвер не довёл drain (таймаут) — это не
              * чистый конец потока, клиент должен получить ошибку. */
@@ -751,24 +964,22 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
                 onError();
                 return;
             }
-            std::unique_ptr<VideoFrame> frame = std::move(fIt->second);
-            mFrameAtDevice.erase(fIt);
+            const bool empty = bytesUsed == 0 || dequeuedBuffer->isError();
             dequeuedBuffer.reset();
-            if (bytesUsed == 0) {
-                auto ob = mOutputQueue->getFreeBuffer(bufferId);
-                if (!ob || !std::move(*ob).queueDMABuf(frame->getFDs())) {
-                    ALOGE("h96: re-queue empty DMABUF failed");
+            if (empty) {
+                if (!queueBlock(bufferId)) {
                     onError();
                     return;
                 }
-                mFrameAtDevice.insert_or_assign(bufferId, std::move(frame));
             } else {
+                std::unique_ptr<VideoFrame> frame = std::move(fIt->second);
+                mFrameAtDevice.erase(fIt);
                 frame->setBitstreamId(bitstreamId);
                 frame->setVisibleRect(mVisibleRect);
                 mOutputCb.Run(std::move(frame));
                 tryFetchVideoFrame();
             }
-        } else if (bytesUsed == 0) {
+        } else if (bytesUsed == 0 || dequeuedBuffer->isError()) {
             /* h96: MMAP — пустышка (EOS) сразу назад в очередь. */
             const size_t emptyId = bufferId;
             dequeuedBuffer.reset();
@@ -794,12 +1005,8 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
     }
 
     // Handle resolution change event.
-    if (event && dequeueResolutionChangeEvent()) {
-        if (!changeResolution()) {
-            onError();
-            return;
-        }
-    }
+    changeResolutionIfReady();
+    if (mState == State::Error) return;
 
     // We freed some input buffers, continue handling decode requests.
     if (inputDequeued) {
@@ -807,7 +1014,8 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
                               ::base::BindOnce(&V4L2Decoder::pumpDecodeRequest, mWeakThis));
     }
     // We free some output buffers, try to get VideoFrame.
-    if (outputDequeued) {
+    // h96: there is no pool before the first size, but there may be an end of the stream.
+    if (outputDequeued && mVideoFramePool) {
         mTaskRunner->PostTask(FROM_HERE,
                               ::base::BindOnce(&V4L2Decoder::tryFetchVideoFrame, mWeakThis));
     }
@@ -829,6 +1037,18 @@ bool V4L2Decoder::dequeueResolutionChangeEvent() {
     return false;
 }
 
+// h96 25.12.2026: the driver gives out all pictures of the old size before it reports the new one,
+// but they may still wait here for a free buffer of the surface. The change takes the memory away
+// from them: up to 22 pictures were lost whenever a player changed the quality without a new codec.
+// Their works never got finished either, and with too many of those the player stood still.
+void V4L2Decoder::changeResolutionIfReady() {
+    ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
+    if (!mChangePending || !mDecodedMmapFrames.empty() || mState == State::Error) return;
+
+    mChangePending = false;
+    if (!changeResolution()) onError();
+}
+
 bool V4L2Decoder::changeResolution() {
     ATRACE_CALL();
     ALOGV("%s()", __func__);
@@ -838,10 +1058,10 @@ bool V4L2Decoder::changeResolution() {
         mInitialEosBuffer = nullptr;
     }
 
-    // Fixed driver-owned capture buffers avoid late gralloc QBUF/recycle and
-    // buffer-ID churn. This remains hardware decoding, not a software codec.
+    // Release the previous pool before the capture queue is reconfigured.
     mVideoFramePool.reset();
-    if (!startOutputQueue(mMinNumOutputBuffers, V4L2_MEMORY_MMAP)) {
+    mDirectRefused = false;
+    if (!startOutputQueue(mMinNumOutputBuffers)) {
         ALOGE("Failed to start output queue during DRC.");
         return false;
     }
@@ -854,14 +1074,9 @@ bool V4L2Decoder::changeResolution() {
                               ::base::BindOnce(&V4L2Decoder::pumpDecodeRequest, mWeakThis));
     }
 
-    // The previous pool was released before reconfiguring the capture queue.
-    // Always use flexible pixel 420 format YCBCR_420_888 in Android.
-    mVideoFramePool = mGetPoolCb.Run(mCodedSize, HalPixelFormat::YCBCR_420_888,
-                                     mOutputQueue->allocatedBuffersCount());
-    if (!mVideoFramePool) {
-        ALOGE("Failed to get block pool with size: %s", toString(mCodedSize).c_str());
-        return false;
-    }
+    // h96: a drain that was already sent has been ended by STREAMOFF of the output queue, as
+    // V4L2 demands. Ask again, or a video that changes its size shortly before the end never ends.
+    if (mDrainCb && !sendV4L2DecoderCmd(false)) return false;
 
     tryFetchVideoFrame();
     return true;
@@ -922,6 +1137,12 @@ void V4L2Decoder::tryOutputDecodedFrame() {
     }
     finishDrainIfReady();
     if (mState == State::Error) return;
+
+    // h96: not from here, serviceDeviceTask() may be in the middle of the old queue.
+    if (mChangePending && mDecodedMmapFrames.empty()) {
+        mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(&V4L2Decoder::changeResolutionIfReady,
+                                                          mWeakThis));
+    }
 
     /* держим небольшой запас клиентских блоков наготове */
     if (mReadyClientFrames.size() < kMaxReadyClientFrames && mVideoFramePool)
@@ -996,10 +1217,16 @@ bool V4L2Decoder::copyMmapFrame(const V4L2ReadableBufferRef& src, VideoFrame* fr
 
     // Copy the coded rectangle; retain mVisibleRect for downstream cropping.
     // Copying only visible width/height from (0,0) broke non-zero crop offsets.
-    if (!h96::copyNv12(y + yOffset, src->getPlaneSize(0) - yOffset, mCaptureStride,
-                       uv + uvOffset, src->getPlaneSize(1) - uvOffset,
-                       mCaptureChromaStride, width, height, dst[0], dst[1], dst[2]))
-        return false;
+    const h96::Nv12Picture picture = {y + yOffset,
+                                      src->getPlaneSize(0) - yOffset,
+                                      mCaptureStride,
+                                      uv + uvOffset,
+                                      src->getPlaneSize(1) - uvOffset,
+                                      mCaptureChromaStride,
+                                      width,
+                                      height};
+    if (!mCopyThreads) mCopyThreads = std::make_unique<h96::CopyThreads>(1);
+    if (!h96::copyNv12(picture, dst[0], dst[1], dst[2], mCopyThreads.get())) return false;
 
     // Stage 2: the destination block after the copy, still mapped and not yet published.
     if (cap) {
@@ -1047,26 +1274,59 @@ void V4L2Decoder::tryFetchVideoFrame() {
         return;
     }
 
-    if (mReuseFrameQueue.empty()) {
-        if (!mVideoFramePool->getVideoFrame(
-                    ::base::BindOnce(&V4L2Decoder::onVideoFrameReady, mWeakThis))) {
-            ALOGV("%s(): Previous callback is running, ignore.", __func__);
-        }
+    if (!mVideoFramePool->getVideoFrame(
+                ::base::BindOnce(&V4L2Decoder::onVideoFrameReady, mWeakThis))) {
+        ALOGV("%s(): Previous callback is running, ignore.", __func__);
+    }
+}
 
-        return;
+// Every block keeps the V4L2 buffer it got first. The IDs are those of the memory itself, so a
+// buffer that the framework moves to another surface is recognized as well.
+std::optional<size_t> V4L2Decoder::slotForBlock(uint32_t blockId) {
+    const auto known = mBlockIdToV4L2Id.find(blockId);
+    if (known != mBlockIdToV4L2Id.end()) {
+        if (mFrameAtDevice.count(known->second)) return std::nullopt;
+        return known->second;
     }
 
-    // Reuse output picture buffers that were abandoned after STREAMOFF first.
-    // NOTE(b/270003218 and b/297228544): This avoids issues with lack of
-    // ability to return all picture buffers on STREAMOFF from VDA and
-    // saves on IPC with BufferQueue increasing overall responsiveness.
-    uint32_t blockId = mReuseFrameQueue.front().first;
-    std::unique_ptr<VideoFrame> frame = std::move(mReuseFrameQueue.front().second);
-    mReuseFrameQueue.pop();
+    size_t slot = mBlockIdToV4L2Id.size();
+    if (slot >= mSlotLastUse.size()) {
+        // No V4L2 buffer is left: the client has set another surface, which brings its own
+        // blocks. Take the one whose block has not been seen for the longest time. If the
+        // decoder still needs the picture in it, the driver keeps that memory itself.
+        slot = mSlotLastUse.size();
+        for (size_t i = 0; i < mSlotLastUse.size(); ++i) {
+            if (mFrameAtDevice.count(i)) continue;
+            if (slot == mSlotLastUse.size() || mSlotLastUse[i] < mSlotLastUse[slot]) slot = i;
+        }
+        if (slot == mSlotLastUse.size()) return std::nullopt;
 
-    // Avoid recursive calls
-    mTaskRunner->PostTask(FROM_HERE, ::base::BindOnce(&V4L2Decoder::onVideoFrameReady, mWeakThis,
-                                                      std::make_pair(std::move(frame), blockId)));
+        const auto old = std::find_if(mBlockIdToV4L2Id.begin(), mBlockIdToV4L2Id.end(),
+                                      [slot](const auto& el) { return el.second == slot; });
+        ALOGV("h96: block %u replaces %zu in V4L2 buffer %zu", blockId, old->first, slot);
+        mBlockIdToV4L2Id.erase(old);
+    }
+    mBlockIdToV4L2Id.emplace(blockId, slot);
+    return slot;
+}
+
+// Gives the block in mFrameAtDevice[slot] to the driver.
+bool V4L2Decoder::queueBlock(size_t slot) {
+    const std::vector<int>& fds = mFrameAtDevice.at(slot)->getFDs();
+    auto buffer = mOutputQueue->getFreeBuffer(slot);
+    if (!buffer) {
+        ALOGE("h96: V4L2 buffer %zu is not free", slot);
+        return false;
+    }
+    // Both planes are in one dma-buf and the driver puts the chroma behind the luma, so the
+    // first plane has to announce all of it.
+    buffer->setPlaneSize(0, dmabufSize(fds[0]));
+    if (!std::move(*buffer).queueDMABuf(fds)) {
+        ALOGE("h96: failed to queue the block for V4L2 buffer %zu", slot);
+        return false;
+    }
+    mSlotLastUse[slot] = ++mSlotClock;
+    return true;
 }
 
 void V4L2Decoder::onVideoFrameReady(
@@ -1094,40 +1354,47 @@ void V4L2Decoder::onVideoFrameReady(
         return;
     }
 
-    /* h96 zero-copy: блок отправляется декодеру в свой (навсегда
-     * закреплённый) v4l2-слот. */
-    size_t v4l2Id;
-    auto idIt = mBlockIdToV4L2Id.find(blockId);
-    if (idIt != mBlockIdToV4L2Id.end()) {
-        v4l2Id = idIt->second;
-    } else if (mBlockIdToV4L2Id.size() < mOutputQueue->allocatedBuffersCount()) {
-        v4l2Id = mBlockIdToV4L2Id.size();
-        mBlockIdToV4L2Id.emplace(blockId, v4l2Id);
-        ALOGV("h96: bind block %u -> v4l2 slot %zu", blockId, v4l2Id);
-    } else {
-        /* Незнакомый блок при полной карте: канвасы защёлкнуты, чужой
-         * физадрес декодеру отдавать нельзя. Карантиним, чтобы пул не
-         * гонял его нам по кругу. */
-        ALOGV("h96: quarantine unknown block %u", blockId);
-        mQuarantineBlocks.push_back(std::move(frame));
-        if (mQuarantineBlocks.size() > 4)
-            mQuarantineBlocks.erase(mQuarantineBlocks.begin());
-        tryFetchVideoFrame();
+    const bool isNew = mBlockIdToV4L2Id.find(blockId) == mBlockIdToV4L2Id.end();
+    if (isNew && !layoutFits(frame.get())) {
+        if (!mBlockIdToV4L2Id.empty()) {
+            ALOGE("h96: the surface has changed the layout of its buffers");
+            onError();
+            return;
+        }
+        frame.reset();
+        copyFromNowOn();
         return;
     }
 
-    auto ob = mOutputQueue->getFreeBuffer(v4l2Id);
-    if (!ob) {
-        ALOGE("h96: v4l2 slot %zu busy for block %u", v4l2Id, blockId);
+    const std::optional<size_t> slot = slotForBlock(blockId);
+    if (!slot) {
+        ALOGE("h96: no V4L2 buffer for block %u", blockId);
         onError();
         return;
     }
-    if (!std::move(*ob).queueDMABuf(frame->getFDs())) {
-        ALOGE("h96: queueDMABuf failed (block %u, slot %zu)", blockId, v4l2Id);
+    mFrameAtDevice[*slot] = std::move(frame);
+    if (!queueBlock(*slot)) {
+        // The first one: its memory may be in pieces, there is no IOMMU to put them together.
+        if (isNew && mBlockIdToV4L2Id.size() == 1)
+            copyFromNowOn();
+        else
+            onError();
+        return;
+    }
+    tryFetchVideoFrame();
+}
+
+// h96: with the very first block of a surface it turns out that the hardware cannot write into it.
+// Nothing is decoded yet, so go back to buffers of the driver and copy the pictures.
+void V4L2Decoder::copyFromNowOn() {
+    ALOGW("h96: the decoder cannot write into the buffers of this surface");
+    mDirectRefused = true;
+    mVideoFramePool.reset();
+    // As in changeResolution(): STREAMOFF has ended the drain.
+    if (!startOutputQueue(mMinNumOutputBuffers) || (mDrainCb && !sendV4L2DecoderCmd(false))) {
         onError();
         return;
     }
-    mFrameAtDevice.insert_or_assign(v4l2Id, std::move(frame));
     tryFetchVideoFrame();
 }
 
@@ -1166,7 +1433,7 @@ Rect V4L2Decoder::getVisibleRect(const ui::Size& codedSize) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
 
-    struct v4l2_rect* visible_rect = nullptr;
+    struct v4l2_rect visible_rect;
     struct v4l2_selection selection_arg;
     memset(&selection_arg, 0, sizeof(selection_arg));
     selection_arg.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -1174,7 +1441,7 @@ Rect V4L2Decoder::getVisibleRect(const ui::Size& codedSize) {
 
     if (mDevice->ioctl(VIDIOC_G_SELECTION, &selection_arg) == 0) {
         ALOGV("VIDIOC_G_SELECTION is supported");
-        visible_rect = &selection_arg.r;
+        visible_rect = selection_arg.r;
     } else {
         ALOGV("Fallback to VIDIOC_G_CROP");
         struct v4l2_crop crop_arg;
@@ -1185,11 +1452,11 @@ Rect V4L2Decoder::getVisibleRect(const ui::Size& codedSize) {
             ALOGW("ioctl() VIDIOC_G_CROP failed");
             return Rect(codedSize.width, codedSize.height);
         }
-        visible_rect = &crop_arg.c;
+        visible_rect = crop_arg.c;
     }
 
-    Rect rect(visible_rect->left, visible_rect->top, visible_rect->left + visible_rect->width,
-              visible_rect->top + visible_rect->height);
+    Rect rect(visible_rect.left, visible_rect.top, visible_rect.left + visible_rect.width,
+              visible_rect.top + visible_rect.height);
     ALOGV("visible rectangle is %s", toString(rect).c_str());
     if (!contains(Rect(codedSize.width, codedSize.height), rect)) {
         ALOGW("visible rectangle %s is not inside coded size %s", toString(rect).c_str(),
@@ -1225,6 +1492,8 @@ void V4L2Decoder::onError() {
 
     if (mState == State::Error) return;
     setState(State::Error);
+    // h96: nobody fetches the events any more, the thread would never sleep again
+    mDevice->stopPolling();
     mErrorCb.Run();
 }
 

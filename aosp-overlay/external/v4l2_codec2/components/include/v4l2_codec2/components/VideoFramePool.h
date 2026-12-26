@@ -42,6 +42,9 @@ public:
     // be dropped directly.
     bool getVideoFrame(GetVideoFrameCB cb);
 
+    // h96: true when the blocks belong to a surface, false when the client reads the pictures.
+    bool isForSurface() const;
+
 private:
     // |blockPool| is the C2BlockPool that we fetch graphic blocks from.
     // |maxBufferCount| maximum number of buffer that should should provide to client

@@ -37,6 +37,10 @@ public:
     virtual void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) = 0;
     virtual void drain(DecodeCB drainCb) = 0;
     virtual void flush() = 0;
+    // h96: after the error callback: starts again, empty. False if that is not possible.
+    virtual bool recover() { return false; }
+    // h96: true if a picture could be given out now, but there is none
+    virtual bool isIdle() const { return false; }
 };
 
 }  // namespace android

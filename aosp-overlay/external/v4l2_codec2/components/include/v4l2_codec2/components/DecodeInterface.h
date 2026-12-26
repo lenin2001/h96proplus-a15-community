@@ -52,6 +52,7 @@ private:
                                         C2P<C2StreamColorAspectsInfo::output>& merged,
                                         const C2P<C2StreamColorAspectsTuning::output>& def,
                                         const C2P<C2StreamColorAspectsInfo::input>& coded);
+    static C2R HdrStaticInfoSetter(bool mayBlock, C2P<C2StreamHdrStaticInfo::output>& info);
 
     // The kind of the component; should be C2Component::KIND_DECODER.
     std::shared_ptr<C2ComponentKindSetting> mKind;
@@ -99,6 +100,8 @@ private:
     // former has higher priority. This parameter is used for component to provide color aspects
     // as C2Info in decoded output buffers.
     std::shared_ptr<C2StreamColorAspectsInfo::output> mColorAspects;
+    // h96: only there to be listed, see DecodeInterface.cpp
+    std::shared_ptr<C2StreamHdrStaticInfo::output> mHdrStaticInfo;
 
     c2_status_t mInitStatus;
     std::optional<VideoCodec> mVideoCodec;

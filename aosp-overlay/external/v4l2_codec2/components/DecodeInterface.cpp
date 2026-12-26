@@ -30,7 +30,11 @@ constexpr size_t k4KArea = 3840 * 2160;
 // https://source.chromium.org/chromium/chromium/src/+/main:media/gpu/gpu_video_encode_accelerator_helpers.cc;l=25
 constexpr size_t kInputBufferSizeFor1080p = 2 * 1024 * 1024;  // 2MB
 // Input bitstream buffer size for up to 4k streams.
-constexpr size_t kInputBufferSizeFor4K = 4 * kInputBufferSizeFor1080p;
+// h96 26.12.2026: 4 MB instead of 8. Every input buffer of MediaCodec is that large, about 14 of them,
+// and those of the driver as well: 240 MB of the 2 GB that this box has, for packets of 100 kB. HEVC
+// and VP9 allow no picture of more than 3.1 MB at 3840x2160 (a quarter of the raw size), and ExoPlayer
+// asks for just that. An application that needs more says so with KEY_MAX_INPUT_SIZE and gets it.
+constexpr size_t kInputBufferSizeFor4K = 2 * kInputBufferSizeFor1080p;
 
 size_t calculateInputBufferSize(size_t area) {
     if (area > k4KArea) {
@@ -99,6 +103,12 @@ C2R DecodeInterface::MergedColorAspectsSetter(bool /* mayBlock */,
 }
 
 // static
+C2R DecodeInterface::HdrStaticInfoSetter(bool /* mayBlock */,
+                                         C2P<C2StreamHdrStaticInfo::output>& /* info */) {
+    return C2R::Ok();
+}
+
+// static
 C2R DecodeInterface::MaxInputBufferSizeCalculator(
         bool /* mayBlock */, C2P<C2StreamMaxBufferSizeInfo::input>& me,
         const C2P<C2StreamPictureSizeInfo::output>& size) {
@@ -134,28 +144,17 @@ DecodeInterface::DecodeInterface(const std::string& name,
         }
     }
 
-    // h96: не заявляем 10-битные профили. Вывод у нас NV12/SDR, а 10-бит
-    // на GXM требует непрерывных FBC-аллокаций, которые тихо не собираются
-    // (26.08: SmartTube выбрал vp9.2 1440p60 HDR — декодер молча не выдал
-    // ни кадра, плеер вечно BUFFERING; ср. hevc-4k-10bit в docs/hevc-testing).
-    // Без этих профилей ExoPlayer сам выбирает vp9 profile 0 или AVC.
-    profiles.erase(std::remove_if(profiles.begin(), profiles.end(),
-                                  [](uint32_t p) {
-                                      return p == C2Config::PROFILE_VP9_2 ||
-                                             p == C2Config::PROFILE_VP9_3 ||
-                                             p == C2Config::PROFILE_HEVC_MAIN_10;
-                                  }),
-                   profiles.end());
+    // h96 26.12: 10 bits (HEVC Main10, VP9 profile 2) come and go with the kernel. It names these
+    // profiles since patch 0086, when it had learned to decode them without buffers of 40 MB in one
+    // piece (0082) and to show HDR on an ordinary screen (0085). The pictures we get have 8 bits.
 
     // In case of no supported profile or uninitialized device maxSize is set to default
     if (maxSize == ui::Size(1, 1)) maxSize = ui::Size(4096, 4096);
 
-    // h96: MMAP+CPU-copy output path sustains only ~10 fps at 1080p on the
-    // S912's A53 cores - not realtime, the player starves and deadlocks.
-    // Advertise 720p max so adaptive players pick a stream we can decode
-    // at full speed. Remove when a zero-copy/GE2D output path lands.
-    if (maxSize.width > 1280) maxSize.setWidth(1280);
-    if (maxSize.height > 736) maxSize.setHeight(736);
+    // h96: videos filmed upright are as large, only the other way round (kernel patch 0079). What
+    // Android tells the players about sizes and speed is in media_codecs.xml, not here.
+    maxSize.setWidth(std::max(maxSize.width, maxSize.height));
+    maxSize.setHeight(maxSize.width);
 
     if (profiles.empty()) {
         ALOGW("No supported profiles for H264 codec");
@@ -207,7 +206,8 @@ DecodeInterface::DecodeInterface(const std::string& name,
         case VideoCodec::VP9:
             levels = {C2Config::LEVEL_VP9_1,   C2Config::LEVEL_VP9_1_1, C2Config::LEVEL_VP9_2,
                       C2Config::LEVEL_VP9_2_1, C2Config::LEVEL_VP9_3,   C2Config::LEVEL_VP9_3_1,
-                      C2Config::LEVEL_VP9_4,   C2Config::LEVEL_VP9_4_1, C2Config::LEVEL_VP9_5};
+                      C2Config::LEVEL_VP9_4,   C2Config::LEVEL_VP9_4_1, C2Config::LEVEL_VP9_5,
+                      C2Config::LEVEL_VP9_5_1};
             break;
         case VideoCodec::HEVC:
             levels = {C2Config::LEVEL_HEVC_MAIN_1,   C2Config::LEVEL_HEVC_MAIN_2,
@@ -404,9 +404,34 @@ DecodeInterface::DecodeInterface(const std::string& name,
                     .withSetter(DefaultColorAspectsSetter)
                     .build());
 
+    // h96: the list of profiles that Android makes of ours has HEVCProfileMain10HDR10 only if the
+    // component knows this parameter. VP9 does not need it. Nobody uses the values: the kernel
+    // converts every HDR video with the same curve.
+    if (mVideoCodec == VideoCodec::HEVC &&
+        std::find(profiles.begin(), profiles.end(),
+                  static_cast<uint32_t>(C2Config::PROFILE_HEVC_MAIN_10)) != profiles.end()) {
+        addParameter(DefineParam(mHdrStaticInfo, C2_PARAMKEY_HDR_STATIC_INFO)
+                             .withDefault(new C2StreamHdrStaticInfo::output(0u))
+                             .withFields({C2F(mHdrStaticInfo, mastering.red.x).any(),
+                                          C2F(mHdrStaticInfo, mastering.red.y).any(),
+                                          C2F(mHdrStaticInfo, mastering.green.x).any(),
+                                          C2F(mHdrStaticInfo, mastering.green.y).any(),
+                                          C2F(mHdrStaticInfo, mastering.blue.x).any(),
+                                          C2F(mHdrStaticInfo, mastering.blue.y).any(),
+                                          C2F(mHdrStaticInfo, mastering.white.x).any(),
+                                          C2F(mHdrStaticInfo, mastering.white.y).any(),
+                                          C2F(mHdrStaticInfo, mastering.maxLuminance).any(),
+                                          C2F(mHdrStaticInfo, mastering.minLuminance).any(),
+                                          C2F(mHdrStaticInfo, maxCll).any(),
+                                          C2F(mHdrStaticInfo, maxFall).any()})
+                             .withSetter(HdrStaticInfoSetter)
+                             .build());
+    }
+
     // At this moment v4l2_codec2 support decoding this information only for
-    // unprotected H264 and both protected and unprotected HEVC.
-    if ((mVideoCodec == VideoCodec::H264 && !secureMode) || mVideoCodec == VideoCodec::HEVC) {
+    // unprotected H264 and both protected and unprotected HEVC. h96: and unprotected VP9.
+    if ((mVideoCodec == VideoCodec::H264 && !secureMode) || mVideoCodec == VideoCodec::HEVC ||
+        (mVideoCodec == VideoCodec::VP9 && !secureMode)) {
         addParameter(DefineParam(mColorAspects, C2_PARAMKEY_COLOR_ASPECTS)
                              .withDefault(new C2StreamColorAspectsInfo::output(
                                      0u, C2Color::RANGE_UNSPECIFIED, C2Color::PRIMARIES_UNSPECIFIED,

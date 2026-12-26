@@ -24,7 +24,9 @@ V4L2DevicePoller::V4L2DevicePoller(V4L2Device* const device, const std::string& 
       : mDevice(device),
         mPollThread(std::move(threadName)),
         mClientTaskTunner(std::move(taskRunner)),
-        mStopPolling(false) {}
+        mStopPolling(false) {
+    mWeakThis = mWeakThisFactory.GetWeakPtr();
+}
 
 V4L2DevicePoller::~V4L2DevicePoller() {
     ALOG_ASSERT(mClientTaskTunner->RunsTasksInCurrentSequence());
@@ -51,8 +53,10 @@ bool V4L2DevicePoller::startPolling(EventCallback eventCallback,
 
     mPollBuffers.store(false);
     mStopPolling.store(false);
+    mServicePending.store(false);
     mPollThread.task_runner()->PostTask(
-            FROM_HERE, base::BindOnce(&V4L2DevicePoller::devicePollTask, base::Unretained(this)));
+            FROM_HERE, base::BindOnce(&V4L2DevicePoller::devicePollTask, base::Unretained(this),
+                                      ++mGeneration));
 
     ALOGV("Polling thread started");
 
@@ -68,6 +72,7 @@ bool V4L2DevicePoller::stopPolling() {
 
     ALOGV("Stopping polling");
 
+    ++mGeneration;
     mStopPolling.store(true);
 
     if (!mDevice->setDevicePollInterrupt()) {
@@ -110,7 +115,7 @@ void V4L2DevicePoller::schedulePoll() {
     }
 }
 
-void V4L2DevicePoller::devicePollTask() {
+void V4L2DevicePoller::devicePollTask(uint32_t generation) {
     ALOG_ASSERT(mPollThread.task_runner()->RunsTasksInCurrentSequence());
 
     while (true) {
@@ -124,11 +129,17 @@ void V4L2DevicePoller::devicePollTask() {
         bool event_pending = false;
         bool buffers_pending = false;
 
+        // h96 25.12.2026: an event stays pending until the client has fetched it, so poll() came
+        // back at once, and every time there was one more task for the client. With a decoder that
+        // copies a picture meanwhile these were hundreds. Now only the interrupt is watched
+        // until the client has looked, see service().
+        const bool looked = !mServicePending.load();
         ALOGV("Polling device.");
-        bool poll_buffers = mPollBuffers.exchange(false);
-        if (!mDevice->poll(true, poll_buffers, &event_pending, &buffers_pending)) {
+        bool poll_buffers = looked && mPollBuffers.exchange(false);
+        if (!mDevice->poll(looked, poll_buffers, &event_pending, &buffers_pending)) {
             ALOGE("An error occurred while polling, calling error callback");
-            mClientTaskTunner->PostTask(FROM_HERE, mErrorCallback);
+            mClientTaskTunner->PostTask(
+                    FROM_HERE, base::BindOnce(&V4L2DevicePoller::fail, mWeakThis, generation));
             return;
         }
 
@@ -145,8 +156,31 @@ void V4L2DevicePoller::devicePollTask() {
         if (buffers_pending || event_pending) {
             ALOGV("Poll returned, calling event callback. event_pending=%d buffers_pending=%d",
                   event_pending, buffers_pending);
-            mClientTaskTunner->PostTask(FROM_HERE, base::Bind(mEventCallback, event_pending));
+            mServicePending.store(true);
+            mClientTaskTunner->PostTask(
+                    FROM_HERE,
+                    base::BindOnce(&V4L2DevicePoller::service, mWeakThis, generation, event_pending));
         }
+    }
+}
+
+void V4L2DevicePoller::fail(uint32_t generation) {
+    ALOG_ASSERT(mClientTaskTunner->RunsTasksInCurrentSequence());
+
+    if (generation == mGeneration) mErrorCallback.Run();
+}
+
+void V4L2DevicePoller::service(uint32_t generation, bool event) {
+    ALOG_ASSERT(mClientTaskTunner->RunsTasksInCurrentSequence());
+
+    if (generation != mGeneration) return;
+    const ::base::WeakPtr<V4L2DevicePoller> self = mWeakThis;
+    mEventCallback.Run(event);
+    if (!self || generation != mGeneration) return;
+
+    mServicePending.store(false);
+    if (isPolling() && !mDevice->setDevicePollInterrupt()) {
+        ALOGE("Failed to wake the poll thread.");
     }
 }
 

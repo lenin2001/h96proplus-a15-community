@@ -9,6 +9,7 @@
 #include <atomic>
 
 #include <base/callback_forward.h>
+#include <base/memory/weak_ptr.h>
 #include <base/sequence_checker.h>
 #include <base/sequenced_task_runner.h>
 #include <base/synchronization/waitable_event.h>
@@ -62,7 +63,10 @@ public:
 private:
     // Perform a poll() on |mDevice| and post either |mEventCallback| or |mErrorCallback| on the
     // client's sequence when poll() returns.
-    void devicePollTask();
+    void devicePollTask(uint32_t generation);
+    // h96: runs |mEventCallback| on the client's sequence and lets the thread poll again.
+    void service(uint32_t generation, bool event);
+    void fail(uint32_t generation);
 
     // V4L2 device we are polling.
     V4L2Device* const mDevice;
@@ -79,6 +83,14 @@ private:
     std::atomic_bool mStopPolling;
     // Set to true when we wish poll to await for QBUF/DQBUF readiness
     std::atomic_bool mPollBuffers;
+    // h96: the client has been told, but has not looked yet.
+    std::atomic_bool mServicePending = false;
+    // h96: changes with every start and stop, so that nothing from before arrives afterwards. Used
+    // on the client's sequence only.
+    uint32_t mGeneration = 0;
+
+    ::base::WeakPtr<V4L2DevicePoller> mWeakThis;
+    ::base::WeakPtrFactory<V4L2DevicePoller> mWeakThisFactory{this};
 };
 
 }  // namespace android

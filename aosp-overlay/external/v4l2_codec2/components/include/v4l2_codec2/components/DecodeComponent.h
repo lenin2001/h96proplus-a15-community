@@ -70,6 +70,8 @@ protected:
 
     void processCSDWork(const int32_t bitstreamId, const C2Work* work);
     void processWork(const int32_t bitstreamId, const C2Work* work);
+    // h96: what the stream says about its colours, for the pictures from |work| on
+    bool setCodedColorAspects(C2StreamColorAspectsInfo::input* codedAspects, const C2Work& work);
     void processWorkBuffer(const int32_t bitstreamId, const C2ConstLinearBlock& linearBlock);
 
     /* h96 18.09: CSD-кэш. cacheCsd() копирует БАЙТЫ (не ссылку) из клиентского
@@ -77,6 +79,7 @@ protected:
      * clearCsdRun() вызывается ТОЛЬКО на границе сессии (stopTask/releaseTask),
      * никогда на flush. */
     void cacheCsd(const C2ConstLinearBlock& linearBlock);
+    void cacheInBandCsd(const C2ConstLinearBlock& linearBlock);
     bool buildCsdBlocks();
     void clearCsdRun(const char* reason);
 
@@ -86,11 +89,14 @@ protected:
                                                       size_t numBuffers);
     // Detect and report works with no-show frame, only used at VP8 and VP9.
     void detectNoShowFrameWorksAndReportIfFinished(const C2WorkOrdinalStruct& currOrdinal);
+    // h96: finish the works of packets that give no picture when nothing moves any more
+    void watchForStarvation();
+    void checkForStarvation(uint64_t pictureCount);
 
     // Finish callbacks of each method.
     void onOutputFrameReady(std::unique_ptr<VideoFrame> frame);
     void onDecodeDone(int32_t bitstreamId, VideoDecoder::DecodeStatus status);
-    void onDrainDone(VideoDecoder::DecodeStatus status);
+    void onDrainDone(uint32_t id, VideoDecoder::DecodeStatus status);
     void onFlushDone();
 
     // Try to process decoding works at |mPendingWorks|.
@@ -102,6 +108,14 @@ protected:
     bool reportWork(std::unique_ptr<C2Work> work);
     // Report error when any error occurs.
     void reportError(c2_status_t error);
+
+    // h96: the decoder has given up. Start it again and go on with the next key picture.
+    void onDecoderError();
+    void recoverTask();
+    void replayCsd();
+    void waitForKeyPicture();
+    // Finishes a work that has no picture.
+    void dropWork(int32_t bitstreamId);
 
     // Identifier used for debugging purposes.
     uint32_t mDebugStreamId;
@@ -149,6 +163,21 @@ protected:
     // the drain request, and unset either after reportEOSWork() (EOS is outputted), or
     // reportAbandonedWorks() (drain is cancelled and works are abandoned).
     bool mIsDraining = false;
+    // h96: between onDecoderError() and recoverTask() nothing goes to the decoder
+    bool mRecovering = false;
+    // h96: nothing can be decoded before the next key picture. So these packets are not even sent:
+    // nobody would tell us that they gave no picture.
+    bool mWaitForKey = true;
+    int mSkipped = 0;
+    // h96: the decoder does not know the newest parameter sets yet
+    bool mCsdChanged = false;
+    // h96: how often in a row, without a single picture in between
+    int mRecoveries = 0;
+    bool mHadPicture = false;
+    uint64_t mPictureCount = 0;
+    bool mWatching = false;  // checkForStarvation() is on its way
+    // h96: the drain that |mIsDraining| means, see onDrainDone()
+    uint32_t mDrainId = 0;
 
     // The mutex lock to synchronize start/stop/reset/release calls.
     std::mutex mStartStopLock;
@@ -164,6 +193,8 @@ protected:
     bool mPendingColorAspectsChange = false;
     // The record of frame index to update color aspects. Details as above.
     uint64_t mPendingColorAspectsChangeFrameIndex;
+    // h96: what the last key picture of a VP9 stream has said
+    std::unique_ptr<C2StreamColorAspectsInfo::input> mVp9ColorAspects;
 
     // The device task runner and its sequence checker. We should interact with
     // |mDevice| on this.

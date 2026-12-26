@@ -37,6 +37,7 @@ constexpr std::initializer_list<uint32_t> kSupportedOutputFourccs = {
 
 namespace h96 {
 class FrameCapture;  // H96Capture.h: disabled-by-default VP9 corruption capture
+class CopyThreads;   // Nv12Copy.h
 }
 
 class V4L2Decoder : public VideoDecoder {
@@ -50,9 +51,13 @@ public:
     void decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB decodeCb) override;
     void drain(DecodeCB drainCb) override;
     void flush() override;
+    bool recover() override;
+    bool isIdle() const override;
 
 private:
-    static constexpr size_t kNumInputBuffers = 16;
+    // h96 26.12.2026: 8 instead of 16. The packets are copied into them, the driver hands each one back
+    // as soon as it is in the decoder's own buffer, and at 4K one takes 4 MB of contiguous memory.
+    static constexpr size_t kNumInputBuffers = 8;
 
     enum class State {
         Idle,  // Not received any decode buffer after initialized, flushed, or drained.
@@ -84,21 +89,33 @@ private:
     // Find the first output format and sets output to its minimal resolution.
     bool setupMinimalOutputFormat();
     // Allocates the at least |minOutputBuffersCount| of output buffers using set format
-    bool startOutputQueue(size_t minOutputBuffersCount, enum v4l2_memory memory);
+    bool startOutputQueue(size_t minOutputBuffersCount);
+    // h96: may the decoder write straight into the buffers of the surface?
+    bool canOutputDirectly() const;
+    // h96: does a picture of the decoder look right in this block of the surface?
+    bool layoutFits(VideoFrame* frame) const;
+    // h96: the V4L2 buffer for a block of the surface, nullopt if all are at the driver
+    std::optional<size_t> slotForBlock(uint32_t blockId);
+    bool queueBlock(size_t slot);
 
     void pumpDecodeRequest();
 
     void serviceDeviceTask(bool event);
     bool dequeueResolutionChangeEvent();
+    // h96: changes the buffers as soon as the client has got all pictures of the old size
+    void changeResolutionIfReady();
     bool changeResolution();
     bool setupOutputFormat(const ui::Size& size);
 
     void tryFetchVideoFrame();
     void onVideoFrameReady(std::optional<VideoFramePool::FrameWithBlockId> frameWithBlockId);
+    void copyFromNowOn();
 
     std::optional<size_t> getNumOutputBuffers();
     std::optional<struct v4l2_format> getFormatInfo();
     Rect getVisibleRect(const ui::Size& codedSize);
+    bool halfIsEnough(const ui::Size& size) const;
+    bool isScaled(const ui::Size& from, const ui::Size& to) const;
     bool sendV4L2DecoderCmd(bool start);
 
     void setState(State newState);
@@ -119,6 +136,8 @@ private:
     std::map<int32_t, DecodeCB> mPendingDecodeCbs;
     // Marks that we need to wait for DRC before drain can complete.
     bool mPendingDRC = false;
+    // h96: the driver has reported a new size and waits for new buffers.
+    bool mChangePending = false;
     // Holds information about secure playback, which won't allow decoder to
     // access frames in order to provide extra meta information (like checking
     // for pending DRC).
@@ -142,17 +161,12 @@ private:
     bool mDrainFailed = false;
     ErrorCB mErrorCb;
 
+    ui::Size mStreamSize;  // h96: the pictures may come at half of it, see halfIsEnough()
     ui::Size mCodedSize;
     Rect mVisibleRect;
 
     // Currently enqueued frame at the deocder device, mapped using V4L2 buffer ID.
     std::map<size_t, std::unique_ptr<VideoFrame>> mFrameAtDevice;
-
-    // A queue of previously enqueued frames, that were returned during flush
-    // (STREAMOFF). Those frames will be reused as soon as `tryFetchVideoFrame`
-    // is called. This is a workaround for b/297228544 and helps with general
-    // responsiveness of the video playback due to b/270003218.
-    std::queue<std::pair<size_t, std::unique_ptr<VideoFrame>>> mReuseFrameQueue;
 
     // Block IDs can be arbitrarily large, but we only have a limited number of
     // buffers. This maintains an association between a block ID and a specific
@@ -164,8 +178,17 @@ private:
     std::queue<V4L2ReadableBufferRef> mDecodedMmapFrames;
     uint32_t mCaptureStride = 0;
     uint32_t mCaptureChromaStride = 0;
+    size_t mCapturePlaneSize = 0;  // luma, the chroma plane is smaller
+    std::unique_ptr<h96::CopyThreads> mCopyThreads;
+
+    // h96 25.12.2026: direct output, see canOutputDirectly(). A block keeps its V4L2 buffer for
+    // as long as possible: mapping it anew costs time, and the hardware reads older pictures
+    // while it decodes new ones.
     bool mUseDmabufOutput = false;
-    std::vector<std::unique_ptr<VideoFrame>> mQuarantineBlocks;
+    bool mDirectRefused = false;  // the hardware cannot write into the blocks of this surface
+    size_t mBuffersForDriver = 0;
+    std::vector<uint64_t> mSlotLastUse;
+    uint64_t mSlotClock = 0;
     void tryOutputDecodedFrame();
     void finishDrainIfReady();
     bool copyMmapFrame(const V4L2ReadableBufferRef& src, VideoFrame* frame);

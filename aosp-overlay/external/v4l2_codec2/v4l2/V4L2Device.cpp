@@ -1234,7 +1234,12 @@ bool V4L2Device::poll(bool pollDevice, bool pollBuffers, bool* eventPending, boo
         return false;
     }
     *eventPending = (pollfd != -1 && pollfds[pollfd].revents & POLLPRI);
-    *buffersPending = (pollfd != -1 && pollfds[pollfd].revents & (POLLIN | POLLOUT));
+    // h96 25.12.2026: POLLERR alone means that waiting is of no use: either no queue has a buffer,
+    // then the next QBUF starts the polling again, or the driver has given up on the stream, then
+    // VIDIOC_DQBUF tells. It was not looked at here, so the player never heard of a broken stream
+    // and stood still for good, while this thread asked again and again and kept a core busy.
+    *buffersPending = (pollfd != -1 && pollBuffers &&
+                       pollfds[pollfd].revents & (POLLIN | POLLOUT | POLLERR));
     return true;
 }
 
@@ -1617,10 +1622,12 @@ std::vector<C2Config::level_t> V4L2Device::queryC2Levels(uint32_t pixFmt) {
     case V4L2_PIX_FMT_VP9:
     case V4L2_PIX_FMT_VP9_FRAME:
         if (!getSupportedLevels(VideoCodec::VP9, &levels)) {
-            ALOGW("Driver doesn't support QUERY VP9 levels, use default values, 1-5");
+            // h96: 5.1 is 4K at 60 pictures per second. Level 5 ends at 37, and players believe it.
+            ALOGW("Driver doesn't support QUERY VP9 levels, use default values, 1-5_1");
             levels = {C2Config::LEVEL_VP9_1,   C2Config::LEVEL_VP9_1_1, C2Config::LEVEL_VP9_2,
                       C2Config::LEVEL_VP9_2_1, C2Config::LEVEL_VP9_3,   C2Config::LEVEL_VP9_3_1,
-                      C2Config::LEVEL_VP9_4,   C2Config::LEVEL_VP9_4_1, C2Config::LEVEL_VP9_5};
+                      C2Config::LEVEL_VP9_4,   C2Config::LEVEL_VP9_4_1, C2Config::LEVEL_VP9_5,
+                      C2Config::LEVEL_VP9_5_1};
         }
         break;
     case V4L2_PIX_FMT_HEVC:

@@ -155,6 +155,11 @@ bool VideoFramePool::shouldDropBuffer(uint32_t bufferId) {
     return false;
 }
 
+bool VideoFramePool::isForSurface() const {
+    const auto id = mBlockPool->getAllocatorId();
+    return id == C2PlatformAllocatorStore::IGBA || id == C2PlatformAllocatorStore::BUFFERQUEUE;
+}
+
 bool VideoFramePool::getVideoFrame(GetVideoFrameCB cb) {
     ALOGV("%s()", __func__);
     ALOG_ASSERT(mClientTaskRunner->RunsTasksInCurrentSequence());

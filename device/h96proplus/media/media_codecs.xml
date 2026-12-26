@@ -17,9 +17,9 @@
      за программным декодером (1080p mpeg2 на A53 тянется легко);
    - secure-варианты — DRM-виджин не входит в цели проекта.
 
-  10-битный HEVC 4K пока НЕ работает (единый огромный FBC-буфер не
-  выделяется из фрагментированного CMA — известное ограничение,
-  docs/hevc-testing.md, прогон 26). Профиль Main10 поэтому не заявлен.
+  10 бит (HEVC Main10, VP9 Profile 2) заявляет само ядро, начиная со сборки #115
+  (патч 0086), здесь их перечислять не нужно. Компонент получает от декодера
+  картинку в 8 бит, а цвета HDR на обычный экран пересчитывает видеотракт (0085).
 -->
 <MediaCodecs>
     <Settings>
@@ -72,6 +72,8 @@
             <Limit name="performance-point-1280x720" value="60" />
             <Limit name="performance-point-720x480" value="60" />
             <Feature name="adaptive-playback" />
+            <!-- 26.12.2026: снятое вертикально, до 2160x3840 (ядро с 0079) -->
+            <Feature name="can-swap-width-height" />
         </MediaCodec>
 
         <!-- 03.09.2026: 4K@60 замерен на железе (vdectest без MD5): HEVC
@@ -91,6 +93,8 @@
             <Limit name="performance-point-1920x1080" value="60" />
             <Limit name="performance-point-1280x720" value="60" />
             <Feature name="adaptive-playback" />
+            <!-- 26.12.2026: снятое вертикально, до 2160x3840 (ядро с 0079) -->
+            <Feature name="can-swap-width-height" />
         </MediaCodec>
 
         <!-- VP9: потолок 1080p СНЯТ (03.09.2026). История: 31.08 из 768 МБ
@@ -114,6 +118,8 @@
             <Limit name="performance-point-1920x1080" value="60" />
             <Limit name="performance-point-1280x720" value="60" />
             <Feature name="adaptive-playback" />
+            <!-- 26.12.2026: снятое вертикально, до 2160x3840 (ядро с 0079) -->
+            <Feature name="can-swap-width-height" />
         </MediaCodec>
     </Decoders>
 
@@ -123,15 +129,24 @@
     <Include href="media_codecs_google_c2_video.xml" />
     <Include href="media_codecs_google_c2_audio.xml" />
 
-    <!-- ⛔ ОТКЛЮЧАЕМ ПРОГРАММНЫЙ AV1 (05.09.2026). Аппаратного AV1 на GXM нет,
-         а софтовые декодеры (их ДВА: c2.android.av1.decoder и dav1d-вариант)
-         1080p на 8×A53 в реальном времени не тянут. Пока av01 есть в списке,
-         SmartTube/ExoPlayer выбирает его и уходит в codec2::software: вечная
-         буферизация, аппаратный vdec НЕ вызывается (в dmesg по vdec пусто —
-         симптом «видео не стартует», замерено 05.09). Без av01-декодера
-         YouTube отдаёт тому же ролику дорожку VP9/AVC → её берёт железо.
-         update="true" enabled="false" — штатный путь отключения кодека,
-         объявленного во включённом файле (MediaCodecsXmlParser.cpp:975,1083). -->
-    <MediaCodec name="c2.android.av1.decoder" type="video/av01" update="true" enabled="false" />
-    <MediaCodec name="c2.android.av1-dav1d.decoder" type="video/av01" update="true" enabled="false" />
+    <!-- AV1 железо не умеет, есть только программный dav1d. Замер 26.12.2026 на
+         приставке, 8 ядер A53: 1080p30 и 720p60 идут без пропусков (занята
+         половина процессора), 1080p60 – нет, показано 6 кадров из 240.
+         Поэтому заявлено не больше 1080p30: на всё, что выше, плеер возьмёт
+         VP9 или H.264, их декодирует железо.
+
+         До 26.12 здесь стояли строки enabled="false", но вне <Decoders>, и
+         Android их не замечал. -->
+    <Decoders>
+        <MediaCodec name="c2.android.av1-dav1d.decoder" type="video/av01" update="true">
+            <Limit name="size" min="2x2" max="1920x1920" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" range="1-244800" />
+        </MediaCodec>
+        <MediaCodec name="c2.android.av1.decoder" type="video/av01" update="true">
+            <Limit name="size" min="2x2" max="1920x1920" />
+            <Limit name="block-size" value="16x16" />
+            <Limit name="blocks-per-second" range="1-244800" />
+        </MediaCodec>
+    </Decoders>
 </MediaCodecs>
