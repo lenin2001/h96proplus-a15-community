@@ -8,12 +8,14 @@
 #include <stdint.h>
 
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <optional>
 #include <utility>
 
 #include <base/callback.h>
 #include <base/memory/weak_ptr.h>
+#include <base/time/time.h>
 
 #include <ui/GraphicBuffer.h>
 #include <ui/Rect.h>
@@ -115,6 +117,12 @@ private:
     std::optional<struct v4l2_format> getFormatInfo();
     Rect getVisibleRect(const ui::Size& codedSize);
     bool halfIsEnough(const ui::Size& size) const;
+    // h96: how fast does the video go?
+    enum class Cadence { UNKNOWN, SLOW, FAST };
+    Cadence cadence() const;
+    bool needsMoreStamps() const;
+    void onStampsTimer();
+    void notePicture(int32_t bitstreamId);
     bool isScaled(const ui::Size& from, const ui::Size& to) const;
     bool sendV4L2DecoderCmd(bool start);
 
@@ -162,6 +170,17 @@ private:
     ErrorCB mErrorCb;
 
     ui::Size mStreamSize;  // h96: the pictures may come at half of it, see halfIsEnough()
+
+    // h96: when the pictures of the last packets are to be shown, for cadence()
+    struct Stamp {
+        int32_t bitstreamId;
+        int64_t us;
+    };
+    std::deque<Stamp> mStamps;
+    int64_t mOutUntil = INT64_MIN;    // the latest of those that the client has got
+    ::base::TimeTicks mStampsUntil;   // changeResolutionIfReady() waits for more of them
+    bool mStampsTimer = false;
+
     ui::Size mCodedSize;
     Rect mVisibleRect;
 

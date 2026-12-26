@@ -1,0 +1,136 @@
+Subject: [PATCH 0027] drm_hwcomposer: 3840x2160 for the screen, 1920x1080 for Android
+
+Since 0023 a 4K television gets 1080p, because an interface of 3840x2160 is too much for this GPU and
+for the memory. With "setprop persist.vendor.h96.uhd 1" it gets its 3840x2160, as soon as it is
+connected again or the box is restarted. Android is not told and goes on with 1920x1080:
+
+- every mode of 1920x1080 is sent as the one of 3840x2160 with the same refresh rate, if the
+  television has it. 24 and 50 Hz work as before;
+- the display doubles the size of the interface while it reads it, that costs nothing;
+- a film of 3840x2160 is shown dot for dot. The decoder component looks at the mode of the screen
+  itself. Above 35 pictures per second it goes on making them smaller, as the memory is not fast
+  enough for 4K60 at the full size: it fell from 60 pictures per second to 8.
+
+Off without the property: it was measured with the data of a 4K television, but nobody has seen it on
+a real one yet.
+---
+diff --git a/hwc2_device/HwcDisplay.cpp b/hwc2_device/HwcDisplay.cpp
+index 9bfb7c6..37c18cc 100644
+--- a/hwc2_device/HwcDisplay.cpp
++++ b/hwc2_device/HwcDisplay.cpp
+@@ -686,6 +686,20 @@ HWC2::Error HwcDisplay::GetReleaseFences(uint32_t *num_elements,
+   return HWC2::Error::None;
+ }
+ 
++/* h96: the mode of the screen may be twice as large as Android thinks */
++static void EnlargeFor(const HwcDisplayConfig *config,
++                       std::vector<LayerData> &layers) {
++  if (config == nullptr || !config->output)
++    return;
++  for (auto &l : layers) {
++    auto &frame = l.pi.display_frame;
++    frame.left *= 2;
++    frame.top *= 2;
++    frame.right *= 2;
++    frame.bottom *= 2;
++  }
++}
++
+ AtomicCommitArgs HwcDisplay::CreateModesetCommit(
+     const HwcDisplayConfig *config,
+     const std::optional<LayerData> &modeset_layer) {
+@@ -703,8 +717,9 @@ AtomicCommitArgs HwcDisplay::CreateModesetCommit(
+   if (composition_layers.empty()) {
+     ALOGW("Attempting to create a modeset commit without a layer.");
+   }
++  EnlargeFor(config, composition_layers);
+ 
+-  args.display_mode = config->mode;
++  args.display_mode = config->OutputMode();
+   args.active = true;
+   args.composition = DrmKmsPlan::CreateDrmKmsPlan(GetPipe(),
+                                                   std::move(
+@@ -851,7 +866,7 @@ HWC2::Error HwcDisplay::CreateComposition(AtomicCommitArgs &a_args) {
+ 
+     configs_.active_config_id = staged_mode_config_id_.value();
+ 
+-    a_args.display_mode = staged_config->mode;
++    a_args.display_mode = staged_config->OutputMode();
+     if (!a_args.test_only) {
+       mode_update_commited_ = true;
+     }
+@@ -909,6 +924,7 @@ HWC2::Error HwcDisplay::CreateComposition(AtomicCommitArgs &a_args) {
+     }
+     composition_layers.emplace_back(l.second->GetLayerData());
+   }
++  EnlargeFor(GetCurrentConfig(), composition_layers);
+ 
+   /* Store plan to ensure shared planes won't be stolen by other display
+    * in between of ValidateDisplay() and PresentDisplay() calls
+diff --git a/hwc2_device/HwcDisplayConfigs.cpp b/hwc2_device/HwcDisplayConfigs.cpp
+index 35ba4e7..3afcd58 100644
+--- a/hwc2_device/HwcDisplayConfigs.cpp
++++ b/hwc2_device/HwcDisplayConfigs.cpp
+@@ -235,6 +235,33 @@ HWC2::Error HwcDisplayConfigs::Update(DrmConnector &connector) {
+         preferred_config_group_id = best->group_id;
+       }
+     }
++
++    /*
++     * "setprop persist.vendor.h96.uhd 1", and the screen gets 3840x2160 all the
++     * same, as soon as it is connected again. Android goes on with 1920x1080 and
++     * is not told. The display enlarges its interface while reading it, that
++     * costs nothing, and a video of that size is shown dot for dot.
++     */
++    if (property_get_bool("persist.vendor.h96.uhd", 0) != 0) {
++      for (auto &[id, c] : hwc_configs) {
++        if (c.disabled || c.IsInterlaced() ||
++            c.mode.GetRawMode().hdisplay != 1920 ||
++            c.mode.GetRawMode().vdisplay != 1080)
++          continue;
++        for (const auto &mode : connector.GetModes()) {
++          const auto &m = mode.GetRawMode();
++          if (m.hdisplay != 3840 || m.vdisplay != 2160 ||
++              (m.flags & (DRM_MODE_FLAG_INTERLACE | DRM_MODE_FLAG_3D_MASK)) !=
++                  0 ||
++              fabsf(mode.GetVRefresh() - c.mode.GetVRefresh()) > 0.01F)
++            continue;
++          ALOGI("h96: %s goes to the screen as %s", c.mode.GetName().c_str(),
++                mode.GetName().c_str());
++          c.output = mode;
++          break;
++        }
++      }
++    }
+   }
+ 
+   for (uint32_t group = 1; group < last_group_id; group++) {
+diff --git a/hwc2_device/HwcDisplayConfigs.h b/hwc2_device/HwcDisplayConfigs.h
+index 33dcb81..49b1909 100644
+--- a/hwc2_device/HwcDisplayConfigs.h
++++ b/hwc2_device/HwcDisplayConfigs.h
+@@ -19,6 +19,7 @@
+ #include <hardware/hwcomposer2.h>
+ 
+ #include <map>
++#include <optional>
+ 
+ #include "drm/DrmMode.h"
+ 
+@@ -32,6 +33,16 @@ struct HwcDisplayConfig {
+   DrmMode mode{};
+   bool disabled{};
+ 
++  /*
++   * h96: what the screen really gets, if it is to be twice as wide and high as
++   * the mode that Android knows about. See HwcDisplayConfigs::Update().
++   */
++  std::optional<DrmMode> output{};
++
++  const DrmMode &OutputMode() const {
++    return output ? *output : mode;
++  }
++
+   bool IsInterlaced() const {
+     return (mode.GetRawMode().flags & DRM_MODE_FLAG_INTERLACE) != 0;
+   }

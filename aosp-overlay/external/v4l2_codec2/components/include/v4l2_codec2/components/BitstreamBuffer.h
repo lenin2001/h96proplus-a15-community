@@ -22,6 +22,8 @@ struct ConstBitstreamBuffer {
     C2ConstLinearBlock dmabuf;
     const size_t offset;
     const size_t size;
+    // h96: when its picture is to be shown, -1 if there is none in it
+    int64_t timestampUs = -1;
 };
 
 // The BitstreamBuffer class can be used to store modifiable encoded video data.

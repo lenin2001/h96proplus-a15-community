@@ -389,14 +389,75 @@ bool V4L2Decoder::canOutputDirectly() const {
 // 12 MB for writing it and 8 more for the display, at 60 pictures per second 1.2 GB/s of the 4.6 that
 // the memory gives, and 4K60 from YouTube stutters. At half the size it is a third of that.
 //
-// Not if the screen would have to enlarge the picture again: 2560x1440 stays as it is.
+// Not if the screen would have to enlarge the picture again: 2560x1440 stays as it is. A screen with
+// 2160 lines (persist.vendor.h96.uhd, composer 0027) gets films dot for dot, but a 4K60 video at half
+// its size like all others: at the full one it fell from 60 pictures per second to 8.
 bool V4L2Decoder::halfIsEnough(const ui::Size& size) const {
     // 0: never. 1: if the screen shows no more. 2: whenever it is possible, for tests.
     const int32_t mode = property_get_int32("debug.h96.half", 1);
     if (mode <= 0 || !isLarge(size)) return false;
     if (mode > 1) return true;
+    // Without a screen, a monitor that sleeps for example, it counts as one with 1080 lines: most are,
+    // and it will be back.
+    const ui::Size screen = screenSize().value_or(ui::Size(1920, 1080));
+    if (size.width / 2 >= screen.width || size.height / 2 >= screen.height) return true;
+    return size.width * size.height > 2560 * 1600 && cadence() != Cadence::SLOW;
+}
+
+// h96: more than 35 pictures per second? The smallest step between the time stamps tells it, they come
+// in the order of decoding. Every player gives them, a frame rate only some do.
+//
+// Only pictures count that the client has not got yet. At a change of the resolution these are the
+// ones of the new size: YouTube gives 480p with 30 pictures per second when 2160p has 60.
+V4L2Decoder::Cadence V4L2Decoder::cadence() const {
+    std::vector<int64_t> stamps;
+    for (const Stamp& stamp : mStamps)
+        if (stamp.us > mOutUntil) stamps.push_back(stamp.us);
+    std::sort(stamps.begin(), stamps.end());
+
+    int64_t smallest = INT64_MAX;
+    for (size_t i = 1; i < stamps.size(); ++i) {
+        // Less than 4 ms is no frame rate but a mistake, or not in microseconds.
+        const int64_t step = stamps[i] - stamps[i - 1];
+        if (step >= 4000) smallest = std::min(smallest, step);
+    }
+    if (smallest <= 1000000 / 35) return Cadence::FAST;
+    // HEVC sends its pictures in another order. The first ones may be 1/8 s apart in a video with 60 of
+    // them per second. In the order that encoders usually take (0 8 4 2 1) the fifth is next to another.
+    const size_t enough = mCodec == VideoCodec::HEVC ? 5 : 2;
+    return stamps.size() >= enough && smallest != INT64_MAX ? Cadence::SLOW : Cadence::UNKNOWN;
+}
+
+void V4L2Decoder::notePicture(int32_t bitstreamId) {
+    for (const Stamp& stamp : mStamps)
+        if (stamp.bitstreamId == bitstreamId) mOutUntil = std::max(mOutUntil, stamp.us);
+}
+
+// h96: does halfIsEnough() need the cadence, and is it still open?
+bool V4L2Decoder::needsMoreStamps() const {
+    constexpr int kEnoughStamps = 8;
+    if (mCodec != VideoCodec::VP9 && mCodec != VideoCodec::HEVC) return false;
+    if (property_get_int32("debug.h96.half", 1) != 1) return false;
+    if (mDrainCb || (!mDecodeRequests.empty() && mDecodeRequests.back().buffer == nullptr))
+        return false;  // the video ends, no more are coming
+    if (std::count_if(mStamps.begin(), mStamps.end(),
+                      [this](const Stamp& stamp) { return stamp.us > mOutUntil; }) >= kEnoughStamps ||
+        cadence() == Cadence::FAST)
+        return false;
+
+    struct v4l2_selection crop = {};
+    crop.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    crop.target = V4L2_SEL_TGT_CROP;
+    if (mDevice->ioctl(VIDIOC_G_SELECTION, &crop) != 0 ||
+        crop.r.width * crop.r.height <= 2560 * 1600)
+        return false;
     const std::optional<ui::Size> screen = screenSize();
-    return screen && (size.width / 2 >= screen->width || size.height / 2 >= screen->height);
+    return screen && screen->width > 1920;
+}
+
+void V4L2Decoder::onStampsTimer() {
+    mStampsTimer = false;
+    changeResolutionIfReady();
 }
 
 // Does the driver make pictures of |to| out of those of |from|? One that cannot do that either has no
@@ -594,6 +655,15 @@ void V4L2Decoder::decode(std::unique_ptr<ConstBitstreamBuffer> buffer, DecodeCB 
 
     if (mState == State::Idle) {
         setState(State::Decoding);
+        // h96: another video, or the same one from the beginning
+        mStamps.clear();
+        mOutUntil = INT64_MIN;
+        mStampsUntil = ::base::TimeTicks();
+    }
+
+    if (buffer->timestampUs >= 0) {
+        mStamps.push_back({buffer->id, buffer->timestampUs});
+        if (mStamps.size() > 64) mStamps.pop_front();
     }
 
     // To determine if the DRC is pending, the access to the frame data is
@@ -773,6 +843,9 @@ void V4L2Decoder::flush() {
     if (mDrainCb) {
         std::move(mDrainCb).Run(VideoDecoder::DecodeStatus::kAborted);
     }
+    mStamps.clear();
+    mOutUntil = INT64_MIN;
+    mStampsUntil = ::base::TimeTicks();
     /* h96 03.09: flush не чистил mDecodeRequests - после seek pumpDecodeRequest
      * кормил драйвер СТАРЫМИ AU, а их decodeCb приходил в DecodeComponent уже
      * после reportAbandonedWorks (разыменование end() -> падение c2-сервиса
@@ -975,6 +1048,7 @@ void V4L2Decoder::serviceDeviceTask(bool event) {
                 std::unique_ptr<VideoFrame> frame = std::move(fIt->second);
                 mFrameAtDevice.erase(fIt);
                 frame->setBitstreamId(bitstreamId);
+                notePicture(bitstreamId);
                 frame->setVisibleRect(mVisibleRect);
                 mOutputCb.Run(std::move(frame));
                 tryFetchVideoFrame();
@@ -1044,6 +1118,23 @@ bool V4L2Decoder::dequeueResolutionChangeEvent() {
 void V4L2Decoder::changeResolutionIfReady() {
     ALOG_ASSERT(mTaskRunner->RunsTasksInCurrentSequence());
     if (!mChangePending || !mDecodedMmapFrames.empty() || mState == State::Error) return;
+
+    // h96: the next packets are on their way
+    if (needsMoreStamps()) {
+        const ::base::TimeTicks now = ::base::TimeTicks::Now();
+        if (mStampsUntil.is_null())
+            mStampsUntil = now + ::base::TimeDelta::FromMilliseconds(120);
+        if (now < mStampsUntil) {
+            if (!mStampsTimer) {
+                mStampsTimer = true;
+                mTaskRunner->PostDelayedTask(
+                        FROM_HERE, ::base::BindOnce(&V4L2Decoder::onStampsTimer, mWeakThis),
+                        ::base::TimeDelta::FromMilliseconds(10));
+            }
+            return;
+        }
+    }
+    mStampsUntil = ::base::TimeTicks();
 
     mChangePending = false;
     if (!changeResolution()) onError();
@@ -1130,6 +1221,7 @@ void V4L2Decoder::tryOutputDecodedFrame() {
 
         ALOGV("h96: copied frame bitstreamId=%d to client block", bitstreamId);
         frame->setBitstreamId(bitstreamId);
+        notePicture(bitstreamId);
         frame->setVisibleRect(mVisibleRect);
         mOutputCb.Run(std::move(frame));
 

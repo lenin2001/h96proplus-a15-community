@@ -652,7 +652,8 @@ void DecodeComponent::processWork(const int32_t bitstreamId, const C2Work* work)
             if (!setCodedColorAspects(&codedAspects, *work)) return;
         }
     }
-    processWorkBuffer(bitstreamId, linearBlock);
+    processWorkBuffer(bitstreamId, linearBlock,
+                      static_cast<int64_t>(work->input.ordinal.timestamp.peekll()));
 }
 
 /* h96 18.09: копия БАЙТОВ CSD. Новая серия (после обычных кадров) заменяет
@@ -778,13 +779,15 @@ void DecodeComponent::clearCsdRun(const char* reason) {
 }
 
 void DecodeComponent::processWorkBuffer(const int32_t bitstreamId,
-                                        const C2ConstLinearBlock& linearBlock) {
+                                        const C2ConstLinearBlock& linearBlock,
+                                        int64_t timestampUs) {
     std::unique_ptr<ConstBitstreamBuffer> buffer = std::make_unique<ConstBitstreamBuffer>(
             bitstreamId, linearBlock, linearBlock.offset(), linearBlock.size());
     if (!buffer) {
         reportError(C2_CORRUPTED);
         return;
     }
+    buffer->timestampUs = timestampUs;
     mDecoder->decode(std::move(buffer),
                      ::base::BindOnce(&DecodeComponent::onDecodeDone, mWeakThis, bitstreamId));
 }

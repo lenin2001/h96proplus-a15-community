@@ -1,0 +1,30 @@
+Subject: [PATCH 0028] DownloadProvider: end the job of a download that is already finished
+
+After POWER the screen went dark, but the box did not go to sleep, sometimes for ten minutes and
+longer. JobScheduler held a wake lock for a job of the DownloadManager that had nothing left to do:
+
+    START: #1000/741 DownloadManager:com.android.providers.downloads
+     STOP: #1000/741 DownloadManager:com.android.providers.downloads app called jobFinished
+    START: #1000/741 DownloadManager:com.android.providers.downloads        0.1 s later, no STOP
+
+A small download can be finished before a second request to start it arrives. DownloadThread sees that
+("Already finished; skipping") and returns, but it does not tell JobScheduler. The job then counts as
+running until it times out.
+
+It happens at the start of the box: Android fetches its list for Certificate Transparency there, two
+small files, while DownloadReceiver starts all downloads that are still open.
+---
+diff --git a/src/com/android/providers/downloads/DownloadThread.java b/src/com/android/providers/downloads/DownloadThread.java
+index 498030d..f4f4e62 100644
+--- a/src/com/android/providers/downloads/DownloadThread.java
++++ b/src/com/android/providers/downloads/DownloadThread.java
+@@ -275,6 +275,9 @@ public class DownloadThread extends Thread {
+         // probably started again while racing with UpdateThread.
+         if (mInfo.queryDownloadStatus() == Downloads.Impl.STATUS_SUCCESS) {
+             logDebug("Already finished; skipping");
++            // h96: the job has to be told, or JobScheduler keeps it running with a wake lock until
++            // it times out, and the box cannot go to sleep.
++            mJobService.jobFinishedInternal(mParams, false);
+             return;
+         }
+ 

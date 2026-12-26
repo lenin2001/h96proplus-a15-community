@@ -1,0 +1,206 @@
+Subject: [PATCH 0026] drm_hwcomposer: hardly any work without a display
+
+A monitor that goes to sleep often disappears for the box, as if somebody had pulled the cable. Then
+the composer shows a display of its own to Android, with 1024x768 at 60 Hz:
+
+- the apps go on with their animations 60 times per second for nobody. A title that scrolls through
+  the browser of SmartTube cost 42 % of a CPU core, SurfaceFlinger another 19 %;
+- SurfaceFlinger wrote "trackPendingFrame: Invalid present fence" into the log just as often;
+- every app got a window of another size, and once more when the monitor came back.
+
+Take five pictures per second instead, and the size of the display that has gone, 1920x1080 if there
+was none yet. And give SurfaceFlinger a fence for every picture, one that is signalled already.
+
+Two old mistakes at the moment when a display goes or comes, found by review:
+
+- the thread that counts the pictures without a display read the list of modes while it was made anew;
+- the thread for the new display did not learn that SurfaceFlinger had already asked for its events.
+
+Who looks at the box over the network without a display sets
+"setprop persist.vendor.h96.headless_fps 60".
+---
+diff --git a/drm/VSyncWorker.cpp b/drm/VSyncWorker.cpp
+index 963a37b..62a9da9 100644
+--- a/drm/VSyncWorker.cpp
++++ b/drm/VSyncWorker.cpp
+@@ -98,8 +98,14 @@ int VSyncWorker::SyntheticWaitVBlank(int64_t *timestamp) {
+   // Default to 60Hz refresh rate
+   constexpr uint32_t kDefaultVSPeriodNs = 16666666;
+   auto period_ns = kDefaultVSPeriodNs;
+-  if (callbacks_.get_vperiod_ns && callbacks_.get_vperiod_ns() != 0)
+-    period_ns = callbacks_.get_vperiod_ns();
++  /* h96: StopThread() may take the callbacks away at any time */
++  decltype(callbacks_.get_vperiod_ns) get_vperiod_ns;
++  {
++    const std::lock_guard<std::mutex> lock(mutex_);
++    get_vperiod_ns = callbacks_.get_vperiod_ns;
++  }
++  if (const uint32_t ns = get_vperiod_ns ? get_vperiod_ns() : 0; ns != 0)
++    period_ns = ns;
+ 
+   auto phased_timestamp = GetPhasedVSync(period_ns, time_now);
+   struct timespec vsync {};
+diff --git a/hwc2_device/HwcDisplay.cpp b/hwc2_device/HwcDisplay.cpp
+index 07fdb9e..9bfb7c6 100644
+--- a/hwc2_device/HwcDisplay.cpp
++++ b/hwc2_device/HwcDisplay.cpp
+@@ -20,11 +20,13 @@
+ #include "HwcDisplay.h"
+ 
+ #include <drm/drm_fourcc.h>
++#include <fcntl.h>
+ #include <linux/dma-buf.h>
+ #include <poll.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
++#include <xf86drm.h>
+ 
+ #include <algorithm>
+ #include <cerrno>
+@@ -341,6 +343,8 @@ HWC2::Error HwcDisplay::Init() {
+             }
+           },
+       .get_vperiod_ns = [this]() -> uint32_t {
++        /* h96: the list of the modes may just be made anew */
++        const std::unique_lock lock(hwc_->GetResMan().GetMainLock());
+         uint32_t outVsyncPeriod = 0;
+         GetDisplayVsyncPeriod(&outVsyncPeriod);
+         return outVsyncPeriod;
+@@ -353,6 +357,9 @@ HWC2::Error HwcDisplay::Init() {
+       ALOGE("Failed to create event worker for d=%d\n", int(handle_));
+       return HWC2::Error::BadDisplay;
+     }
++    /* h96: it is a new one, SurfaceFlinger does not know that */
++    if (vsync_event_en_ || vsync_tracking_en_)
++      vsync_worker_->VSyncControl(true);
+   }
+ 
+   if (!IsInHeadlessMode()) {
+@@ -942,12 +949,35 @@ HWC2::Error HwcDisplay::CreateComposition(AtomicCommitArgs &a_args) {
+   return HWC2::Error::None;
+ }
+ 
++/*
++ * h96: a fence that is signalled already. Without a display there is nothing to
++ * wait for, but SurfaceFlinger writes an error into the log for every picture
++ * that comes back without one. The display driver cannot make a fence out of
++ * nothing, the driver of the GPU can.
++ */
++static int32_t MakeSignalledFence() {
++  // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
++  static int gpu = -1;
++  if (gpu < 0)
++    gpu = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
++
++  uint32_t syncobj = 0;
++  if (gpu < 0 || drmSyncobjCreate(gpu, DRM_SYNCOBJ_CREATE_SIGNALED, &syncobj))
++    return -1;
++
++  int fence = -1;
++  if (drmSyncobjExportSyncFile(gpu, syncobj, &fence))
++    fence = -1;
++  drmSyncobjDestroy(gpu, syncobj);
++  return fence;
++}
++
+ /* Find API details at:
+  * https://cs.android.com/android/platform/superproject/+/android-11.0.0_r3:hardware/libhardware/include/hardware/hwcomposer2.h;l=1805
+  */
+ HWC2::Error HwcDisplay::PresentDisplay(int32_t *out_present_fence) {
+   if (IsInHeadlessMode()) {
+-    *out_present_fence = -1;
++    *out_present_fence = MakeSignalledFence();
+     return HWC2::Error::None;
+   }
+   HWC2::Error ret{};
+diff --git a/hwc2_device/HwcDisplayConfigs.cpp b/hwc2_device/HwcDisplayConfigs.cpp
+index 2112c5d..35ba4e7 100644
+--- a/hwc2_device/HwcDisplayConfigs.cpp
++++ b/hwc2_device/HwcDisplayConfigs.cpp
+@@ -25,11 +25,14 @@
+ #include "utils/log.h"
+ #include "utils/properties.h"
+ 
+-constexpr uint32_t kHeadlessModeDisplayWidthMm = 163;
+-constexpr uint32_t kHeadlessModeDisplayHeightMm = 122;
+-constexpr uint32_t kHeadlessModeDisplayWidthPx = 1024;
+-constexpr uint32_t kHeadlessModeDisplayHeightPx = 768;
+-constexpr uint32_t kHeadlessModeDisplayVRefresh = 60;
++constexpr uint32_t kVirtualModeDisplayWidthMm = 163;
++constexpr uint32_t kVirtualModeDisplayHeightMm = 122;
++constexpr uint32_t kHeadlessModeDisplayWidthMm = 600;
++constexpr uint32_t kHeadlessModeDisplayHeightMm = 340;
++constexpr uint32_t kHeadlessModeDisplayWidthPx = 1920;
++constexpr uint32_t kHeadlessModeDisplayHeightPx = 1080;
++constexpr int32_t kHeadlessModeDisplayVRefresh = 5;
++constexpr uint32_t kVirtualModeDisplayVRefresh = 60;
+ constexpr uint32_t kSyncLen = 10;
+ constexpr uint32_t kBackPorch = 10;
+ constexpr uint32_t kFrontPorch = 10;
+@@ -40,7 +43,21 @@ namespace android {
+ // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
+ uint32_t HwcDisplayConfigs::last_config_id = 1;
+ 
++/*
++ * h96: many monitors disappear when they go to sleep. Until they are back nobody
++ * sees anything, so five pictures per second are enough, animations of the apps
++ * cost a third of a CPU core otherwise. And the size stays that of the display
++ * that has gone: with another one every app has to build its window anew, and
++ * some players stop at that. For a screen that is looked at over the network
++ * there is "setprop persist.vendor.h96.headless_fps 60".
++ */
+ void HwcDisplayConfigs::GenFakeMode(uint16_t width, uint16_t height) {
++  drmModeModeInfo gone{};
++  /* until the first picture it may be one that is left out, see Update() */
++  if (auto active = hwc_configs.find(active_config_id);
++      active != hwc_configs.end() && !active->second.disabled) {
++    gone = active->second.mode.GetRawMode();
++  }
+   hwc_configs.clear();
+ 
+   last_config_id++;
+@@ -48,14 +65,23 @@ void HwcDisplayConfigs::GenFakeMode(uint16_t width, uint16_t height) {
+   auto headless_drm_mode_info = (drmModeModeInfo){
+       .hdisplay = width,
+       .vdisplay = height,
+-      .vrefresh = kHeadlessModeDisplayVRefresh,
++      .vrefresh = kVirtualModeDisplayVRefresh,
+       .name = "VIRTUAL-MODE",
+   };
+ 
+-  if (width == 0 || height == 0) {
++  const bool headless = width == 0 || height == 0;
++  const bool same_size = headless && gone.hdisplay != 0 && gone.vdisplay != 0;
++  if (headless) {
+     strcpy(headless_drm_mode_info.name, "HEADLESS-MODE");
+-    headless_drm_mode_info.hdisplay = kHeadlessModeDisplayWidthPx;
+-    headless_drm_mode_info.vdisplay = kHeadlessModeDisplayHeightPx;
++    headless_drm_mode_info.hdisplay = same_size ? gone.hdisplay
++                                                : kHeadlessModeDisplayWidthPx;
++    headless_drm_mode_info.vdisplay = same_size ? gone.vdisplay
++                                                : kHeadlessModeDisplayHeightPx;
++    const int32_t fps = property_get_int32("persist.vendor.h96.headless_fps",
++                                           kHeadlessModeDisplayVRefresh);
++    headless_drm_mode_info.vrefresh = fps >= 1 && fps <= 60
++                                          ? fps
++                                          : kHeadlessModeDisplayVRefresh;
+   }
+ 
+   /* We need a valid mode to pass the kernel validation */
+@@ -83,8 +109,13 @@ void HwcDisplayConfigs::GenFakeMode(uint16_t width, uint16_t height) {
+       .mode = DrmMode(&headless_drm_mode_info),
+   };
+ 
+-  mm_width = kHeadlessModeDisplayWidthMm;
+-  mm_height = kHeadlessModeDisplayHeightMm;
++  if (!headless) {
++    mm_width = kVirtualModeDisplayWidthMm;
++    mm_height = kVirtualModeDisplayHeightMm;
++  } else if (!same_size || mm_width == 0 || mm_height == 0) {
++    mm_width = kHeadlessModeDisplayWidthMm;
++    mm_height = kHeadlessModeDisplayHeightMm;
++  }
+ }
+ 
+ // NOLINTNEXTLINE (readability-function-cognitive-complexity): Fixme

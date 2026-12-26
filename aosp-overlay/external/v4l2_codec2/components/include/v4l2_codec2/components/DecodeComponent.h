@@ -72,7 +72,8 @@ protected:
     void processWork(const int32_t bitstreamId, const C2Work* work);
     // h96: what the stream says about its colours, for the pictures from |work| on
     bool setCodedColorAspects(C2StreamColorAspectsInfo::input* codedAspects, const C2Work& work);
-    void processWorkBuffer(const int32_t bitstreamId, const C2ConstLinearBlock& linearBlock);
+    void processWorkBuffer(const int32_t bitstreamId, const C2ConstLinearBlock& linearBlock,
+                           int64_t timestampUs = -1);
 
     /* h96 18.09: CSD-кэш. cacheCsd() копирует БАЙТЫ (не ссылку) из клиентского
      * блока; buildCsdBlocks() пересобирает блоки для повтора в НАШЕМ пуле;

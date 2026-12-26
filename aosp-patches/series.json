@@ -219,6 +219,27 @@
       "apply_in": "external/mesa3d",
       "status": "active",
       "note": "2026-12-26; before build/build-mesa.sh, that builds this tree"
+    },
+    {
+      "file": "0026-drm-hwcomposer-hardly-any-work-without-a-display.patch",
+      "project": "external/drm_hwcomposer",
+      "apply_in": "external/drm_hwcomposer",
+      "status": "active",
+      "note": "2026-12-26, after 0024; without a display: 5 pictures per second instead of 60, the size of the display that has gone, a fence for every picture"
+    },
+    {
+      "file": "0027-drm-hwcomposer-4K-output-with-a-1080p-interface.patch",
+      "project": "external/drm_hwcomposer",
+      "apply_in": "external/drm_hwcomposer",
+      "status": "active",
+      "note": "2026-12-26, after 0026; off until persist.vendor.h96.uhd is 1. Belongs together with the v4l2_codec2 overlay of the same day"
+    },
+    {
+      "file": "0028-DownloadProvider-end-the-job-of-a-finished-download.patch",
+      "project": "packages/providers/DownloadProvider",
+      "apply_in": "packages/providers/DownloadProvider",
+      "status": "active",
+      "note": "2026-12-26; a job that never ended kept the box from sleeping"
     }
   ],
   "verification": "2026-10-10 against the maintainer's build tree (read-only): starting from android-15.0.0_r36, the overlay plus all 'active' patches plus 0003 reproduce every locally changed AOSP file byte for byte, except PhoneWindowManager.java, which differs by exactly the excluded patch 0012. A full AOSP build from these inputs was not run."
