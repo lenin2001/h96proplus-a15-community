@@ -23,7 +23,10 @@ full)
     setprop persist.sys.strictmode.disable ""
     setprop persist.traced.enable 1 ;;
 clear)
-    setprop logd.logpersistd clear; sleep 3 ;;
+    # not "setprop logd.logpersistd clear": without the old size it looks for logcat.001 and the like and
+    # leaves logcat.01 to logcat.64, 128 MB
+    setprop logd.logpersistd stop; sleep 1
+    rm -f /data/misc/logd/logcat /data/misc/logd/logcat.[0-9]* ;;
 show) ;;
 *)  sed -n '2,/^NOISE/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
 esac
