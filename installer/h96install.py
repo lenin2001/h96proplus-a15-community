@@ -39,7 +39,7 @@ import time
 import zlib
 
 MIB = 1024 * 1024
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 SAFE_NAME = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 FDT_MAGIC = b"\xd0\x0d\xfe\xed"
 SPARSE_MAGIC = b"\x3a\xff\x26\xed"      # Android sparse container (img2simg output): never a raw partition
@@ -427,6 +427,11 @@ class Remote:
         out = self.must(f"for f in aml_autoscript aml_autoscript.off RESCUE.TAG rescue.img dtb.img; do "
                         f"[ -e {sd}/$f ] && printf 'SD %s 1\\n' $f || printf 'SD %s 0\\n' $f; done", 15)
         return {m.group(1): m.group(2) == "1" for m in re.finditer(r"^SD (\S+) ([01])\s*$", out, re.M)}
+
+    def sd_mounted(self):
+        """False when the rescue runs without its card, started from memory for example."""
+        rc, _ = self.run(f"grep -q ' {self.p['sd']} ' {self.p['mountinfo']}", 15)
+        return rc == 0
 
     def sd_disarm(self):
         sd = self.p["sd"]
@@ -1483,10 +1488,13 @@ def main(argv=None):
             print(f"profile written: {a.out} (keep it private; it identifies your unit)")
             return 0
         if a.cmd == "rescue-disarm":
-            st = remote.sd_disarm()
-            if st.get("aml_autoscript") or st.get("RESCUE.TAG") or not st.get("aml_autoscript.off"):
-                raise VerifyFailed(f"disarm not confirmed: {st}")
-            print(f"SD card disarmed: {st}")
+            if remote.sd_mounted():
+                st = remote.sd_disarm()
+                if st.get("aml_autoscript") or st.get("RESCUE.TAG") or not st.get("aml_autoscript.off"):
+                    raise VerifyFailed(f"disarm not confirmed: {st}")
+                print(f"SD card disarmed: {st}")
+            else:
+                print("the rescue has no SD card mounted: nothing to disarm")
             if a.reboot:
                 remote.reboot()
                 print("rebooting into the eMMC")

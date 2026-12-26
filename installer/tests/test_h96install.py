@@ -801,6 +801,12 @@ class TestRescueCard(Base):
         self.assertTrue(st["aml_autoscript.off"])
         self.assertFalse(st["RESCUE.TAG"])
 
+    def test_card_mounted_or_not(self):
+        self.assertFalse(self.r.sd_mounted())
+        with open(self.r.p["mountinfo"], "a", encoding="utf-8") as f:
+            f.write(f"40 1 179:1 / {self.r.p['sd']} rw - vfat /dev/mmcblk0p1 rw\n")
+        self.assertTrue(self.r.sd_mounted())
+
     def test_disarm_refuses_ambiguous_card(self):
         open(os.path.join(self.box.root, "sd", "aml_autoscript.off"), "w").close()
         with self.assertRaises(h.Refused):
