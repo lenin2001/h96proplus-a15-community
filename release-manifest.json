@@ -20,14 +20,14 @@
   },
   "kernel": {
     "upstream_url": "https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git",
-    "upstream_tag": "v7.1",
-    "upstream_commit": "8cd9520d35a6c38db6567e97dd93b1f11f185dc6",
+    "upstream_tag": "v7.1.13",
+    "upstream_commit": "81d3924095fd017e473332a9b6dd6dd0e3d9a59b",
     "patch_series_file": "kernel/patches/series.json",
     "config_file": "kernel/config/h96proplus_defconfig",
     "config_sha256": "09821e47c8016dded892829527efd1bf31b74347a54da25af82dada7af0ce215",
-    "toolchain_used_for_verification": "aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0; build #115: 13.3.0-6ubuntu2~24.04.2",
-    "equality_with_installed_build_112": "verified 2026-10-10: all 30 source files changed by the series, the DTS and the full .config are byte-identical to the #112 build tree; the DTB compiled from the published DTS equals the installed one. The kernel Image is not expected to be bit-identical: the version string carries build user, host and time.",
-    "current_build": "#115 (2026-12-26) = the whole series, steps 1-73, and the faster bus of the Wi-Fi chip in the DTS. Steps 34-73 (0056-0095) bring 4K60 VP9/HEVC and HDR on a 1080p screen, right pictures after seeks and quality changes, damaged videos that no longer stop the decoder, and the end of a memory corruption that build #114 had (0094 corrects 0055). On the eMMC of the maintainer's unit since 2026-12-26. STATUS.md lists what was verified",
+    "toolchain_used_for_verification": "aarch64-linux-gnu-gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0; builds #115 and #116: 13.3.0-6ubuntu2~24.04.2",
+    "equality_with_installed_build_112": "verified 2026-10-10, when the base was v7.1: all 30 source files changed by the series, the DTS and the full .config are byte-identical to the #112 build tree; the DTB compiled from the published DTS equals the installed one. The kernel Image is not expected to be bit-identical: the version string carries build user, host and time.",
+    "current_build": "#116 (2026-12-26) = the whole series, steps 1-73, on Linux v7.1.13; #115 was the same on v7.1. The DTS has the faster bus of the Wi-Fi chip. Steps 34-73 (0056-0095) bring 4K60 VP9/HEVC and HDR on a 1080p screen, right pictures after seeks and quality changes, damaged videos that no longer stop the decoder, and the end of a memory corruption that build #114 had (0094 corrects 0055). On the eMMC of the maintainer's unit since the evening of 2026-12-26. STATUS.md lists what was verified and one hang in suspend that is not explained yet",
     "boot_image_check": "2026-12-25: build/mkbootimg.sh as of commit f83bab4 repacks the kernel and ramdisk of the installed boot image into the same file byte for byte (a7fac157...); since then the command line also carries video=Composite-1:d",
     "dts_file": "dt/meson-gxm-h96proplus.dts",
     "installed_dtb_sha256": "4acdf708c66f8cc1699da3b0b98187b31c29de6c6343cc6829b667b0c28eac6a"
@@ -55,7 +55,7 @@
     "image_format_checks": "Android sparse images are always refused (the AOSP build output must be converted with simg2img); declared formats are enforced: boot = Android boot image, vendor/system = EROFS, dtb = FDT",
     "read_back_verification": true,
     "loader_environment": "since 0.3.0 the last plan step sets bootcmd='setenv bootargs; run storeboot' and recovery_from_flash='echo h96_stock_recovery_bypassed' (board file, 'env'): the new 64 KiB record is built from the unit's own backed-up record, only these two values change, the CRC32 is recomputed; refused before any write when the CRC fails, the record does not rebuild byte for byte, bootcmd or storeboot are not the stock ones, or the record changed after the backup; plan --keep-env leaves it to the manual UART way; restore puts the record back",
-    "tested": "2026-12-26 on the maintainer's unit: discover, profile-init, plan, backup, install (boot, vendor, both DTB records) and verify, started with Python 3.12 on Windows against the rescue system, which ran from memory instead of from its SD card; the environment had the right values already and was only read. 52 host tests against a simulated eMMC (13 of them for the loader environment); on 2026-11-30 the env code also ran on the tested unit's real stock env dump (2026-08-16, whole partition): CRC verifies, 69 variables in unsorted stock order, the record rebuilds byte for byte, only the two values change; format detection also checked on real abootimg, mkfs.erofs, dtc and img2simg output. Not run on hardware: a first install with --wipe-data, the system image, restore, --resume and writing the environment; an environment written from Linux has never been read by the real loader (the maintainer's unit got the same values through the loader's own saveenv)"
+    "tested": "2026-12-26 on the maintainer's unit: discover, profile-init, plan, backup, install (boot, vendor, both DTB records; in the evening boot and vendor again) and verify, started with Python 3.12 on Windows against the rescue system, which ran from memory instead of from its SD card; the environment had the right values already and was only read. 52 host tests against a simulated eMMC (13 of them for the loader environment); on 2026-11-30 the env code also ran on the tested unit's real stock env dump (2026-08-16, whole partition): CRC verifies, 69 variables in unsorted stock order, the record rebuilds byte for byte, only the two values change; format detection also checked on real abootimg, mkfs.erofs, dtc and img2simg output. Not run on hardware: a first install with --wipe-data, the system image, restore, --resume and writing the environment; an environment written from Linux has never been read by the real loader (the maintainer's unit got the same values through the loader's own saveenv)"
   },
   "third_party_apps": {
     "pins_file": "apps/apps.json",
@@ -73,8 +73,8 @@
   "reference_unit": {
     "inventory": "REFERENCE-UNIT.md",
     "source": "the maintainer's flash journal, 2026-08-31..2026-09-26; checked against the live unit on 2026-12-25 and 26: hashes of boot, vendor, system and both DTB records, the env values, apps and settings; boot, vendor and DTB written anew by installer/h96install.py on 2026-12-26",
-    "boot": "boot115.img, kernel build #115, 21620736 bytes, sha256 fdb70e5857fa3617386c0ecc98694f7581e37f83f5d05b36a557b6ad5326a401",
-    "vendor": "vendor-graft10.img, 82493440 bytes, sha256 15606f3b051915e86d22e974f456eb472684d12a897e39bfaabc424e6806888c (grafted, not a clean build)",
+    "boot": "boot116.img, kernel build #116 (Linux 7.1.13), 21647360 bytes, sha256 febd86e749e9e7f6c86feb617867d9ec5cb420a30eb476de39ad6f50aa9578c6",
+    "vendor": "vendor-graft11.img, 82497536 bytes, sha256 c52de7339ebbfd19c794a38f2439c7a085cc6065440fbad88dbdb65027c5fc34 (grafted, not a clean build)",
     "system": "system-graft5.img, 926183424 bytes, sha256 e0c398e222483c653ca8b1724697edaa4cf2b51c1b87f69831470c2ab59c7de8 (grafted onto a private base that contains five non-working Google packages; not reproduced by the public build)",
     "dtb": "4acdf708c66f8cc1699da3b0b98187b31c29de6c6343cc6829b667b0c28eac6a in both reserved records",
     "images_published": false,
@@ -105,7 +105,7 @@
       "results": "lunch stops with the generating command while the zip is missing; the generator gives the same zip on Windows and Ubuntu 24.04 (sha256 9354300e3d4b9a585b0d356d5c4feb204ea43b02c9440e590912cb10c44ea5df, 369415 bytes, 25 stored entries); m -j3 rc=0 in 53 min (PRODUCT_COPY_FILES is a soong variable, so the analysis reran); /system/media/bootanimation.zip in system.img byte-identical to the generated zip (simg2img + fsck.erofs --extract), 0644 root with a SELinux xattr; new apply-max-performance.sh in vendor/etc; system.img 830410936 bytes sparse",
       "hardware": "not booted"
     },
-    "clean_build": "kernel: prepared from v7.1 and built in a fresh directory (kernel/README.md); Mesa: recipe run on the build host; AOSP: full build of this tree completed 2026-10-15 from a fresh clone (see aosp_build_check); none of its images booted on hardware yet",
+    "clean_build": "kernel: prepared from v7.1 (since 2026-12-26 v7.1.13) and built in a fresh directory (kernel/README.md); Mesa: recipe run on the build host; AOSP: full build of this tree completed 2026-10-15 from a fresh clone (see aosp_build_check); none of its images booted on hardware yet",
     "aosp_build_check": {
       "date": "2026-10-15",
       "method": "DEVELOPMENT.md run end to end from a fresh clone of this repository on a new android-15.0.0_r36 checkout (repo init --depth=1), on a separate disk, without access to the maintainer's tree",
