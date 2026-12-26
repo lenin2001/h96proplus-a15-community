@@ -10,6 +10,9 @@ adb connect "$ANDROID_SERIAL" >/dev/null 2>&1; adb $D root >/dev/null 2>&1; slee
 adb $D shell "am force-stop org.smarttube.stable; am force-stop org.videolan.vlc; am force-stop com.h96.dectest" >/dev/null 2>&1
 sleep 1
 irq0=$(irq); dm0=$(adb $D shell "dmesg | wc -l" | tr -d '\r')
+# also on a box with short logs (tools/logs): let our own lines in while this runs
+tags() { adb $D shell "for t in H96DEC V4L2Decoder V4L2Device VideoFramePool DecodeComponent CCodec; do setprop log.tag.\$t '$1'; done"; }
+tags V; trap 'tags ""' EXIT
 adb $D shell "logcat -c" >/dev/null 2>&1
 echo "boot_id=$(adb $D shell cat /proc/sys/kernel/random/boot_id | tr -d '\r') uptime=$(adb $D shell cut -d' ' -f1 /proc/uptime | tr -d '\r') irq0=$irq0" | tee "$OUT/meta.txt"
 adb $D shell "am start -n com.h96.dectest/.MainActivity $EXTRA" 2>&1 | tail -1 | tee -a "$OUT/meta.txt"

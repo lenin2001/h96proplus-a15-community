@@ -72,9 +72,9 @@
   },
   "reference_unit": {
     "inventory": "REFERENCE-UNIT.md",
-    "source": "the maintainer's flash journal, 2026-08-31..2026-09-26; checked against the live unit on 2026-12-25 and 26: hashes of boot, vendor, system and both DTB records, the env values, apps and settings; boot, vendor and DTB written anew by installer/h96install.py on 2026-12-26",
-    "boot": "boot118.img, kernel build #118 (Linux 7.4), 16869376 bytes, sha256 cda6ef83743df11878705d7b47080b1931190f2cdb5e19e7c73d5e335ed7cc2a",
-    "vendor": "vendor-graft12.img, 82497536 bytes, sha256 12a18f38951298823246c57408a039a1468912b4f10415fee017daf0e3a87463 (grafted, not a clean build)",
+    "source": "the maintainer's flash journal, 2026-08-31..2026-09-26; checked against the live unit on 2026-12-25 and 26: hashes of boot, vendor, system and both DTB records, the env values, apps and settings; boot, vendor and DTB written anew by installer/h96install.py on 2026-12-26, boot and vendor once more on 2026-12-27",
+    "boot": "boot118q.img, kernel build #118 (Linux 7.4) with quiet audit=0 on the command line, 16869376 bytes, sha256 d989f15fc46c93299f13efe7564acde5cc332826016a63939e7c6eb92aa48b0b",
+    "vendor": "vendor-graft13.img, 82497536 bytes, sha256 39eedab2b87e9b6161e0e870c75b043ab38f4719ff15632a39fe27c9470b48cb (grafted, not a clean build)",
     "system": "system-graft5.img, 926183424 bytes, sha256 e0c398e222483c653ca8b1724697edaa4cf2b51c1b87f69831470c2ab59c7de8 (grafted onto a private base that contains five non-working Google packages; not reproduced by the public build)",
     "dtb": "4acdf708c66f8cc1699da3b0b98187b31c29de6c6343cc6829b667b0c28eac6a in both reserved records",
     "images_published": false,

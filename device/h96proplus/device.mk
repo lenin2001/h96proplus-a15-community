@@ -577,11 +577,13 @@ PRODUCT_PACKAGES += \
 PRODUCT_PROPERTY_OVERRIDES += \
     service.adb.tcp.port=5555
 
-# ⚠️ BRING-UP: постоянный logcat на /data/misc/logd — постмортем-диагностика
-# зависаний читается со снятой карты/из стока. Убрать перед релизом.
+# Журналов как можно меньше. До 27.12.2026 здесь стоял постоянный logcat на eMMC
+# (persist.logd.logpersistd=logcatd, по кругу 128 МБ) – для отладки первых загрузок. Теперь журнал
+# только в памяти; полный на диск включает androidboot.h96.bootlog=1. Отчётов о падениях хранится 5, а
+# не 50, служба трассировки Perfetto не запускается.
 PRODUCT_PROPERTY_OVERRIDES += \
-    persist.logd.logpersistd=logcatd \
-    persist.logd.logpersistd.size=64
+    tombstoned.max_tombstone_count=5 \
+    persist.traced.enable=0
 
 # Телефонии нет. Здесь раньше стояло свойство ro.radio.noril — пустое
 # заклинание: во всём дереве Android его никто не читает. Реально

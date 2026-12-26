@@ -18,7 +18,8 @@
 
 **Обновление 26.12.2026.** Публичный установщик записал днём boot, vendor и обе записи DTB
 (ядро #115, vendor graft10, более быстрая шина Wi-Fi), вечером ядро #116 и vendor graft11, а к ночи
-ядро **#118** на Linux 7.4 и vendor **graft12**. System и env не менялись. В /data обновлены
+ядро **#118** на Linux 7.4 и vendor graft12. 27.12 то же ядро записано с тихой командной строкой и
+vendor **graft13**, без отладочных журналов. System и env не менялись. В /data обновлены
 «Настройки» и клавиатура (раздел 5).
 
 Чем эта приставка отличается от установки по [INSTALL.md](INSTALL.md), показывает
@@ -63,16 +64,17 @@
 
 | | |
 |---|---|
-| файл | `boot118.img` (boot image v0, 16869376 байт) |
-| SHA-256 | `cda6ef83743df11878705d7b47080b1931190f2cdb5e19e7c73d5e335ed7cc2a` |
+| файл | `boot118q.img` (boot image v0, 16869376 байт) |
+| SHA-256 | `d989f15fc46c93299f13efe7564acde5cc332826016a63939e7c6eb92aa48b0b` |
 | ядро | сборка **#118** (`uname -v` начинается с `#118`), Linux 7.4 |
-| записан | 26.12.2026, `installer/h96install.py` |
+| записан | 27.12.2026, `installer/h96install.py` |
 
 Ядро собрано из ряда [kernel/patches/series.json](kernel/patches/series.json), ramdisk
 взят из прежнего образа, а образ сделал `build/mkbootimg.sh`. Разделы vendor, system
 и data ядро получает строкой `blkdevparts` из командной строки.
 
-Вечером 26.12 почти пять часов стояло ядро #116 на Linux 7.1.13 (`boot116.img`, 21647360 байт,
+Первый образ этого ядра, `boot118.img` (`cda6ef83743df118…`), отличается только строкой `quiet audit=0`,
+которой в нём не было. Вечером 26.12 почти пять часов стояло ядро #116 на Linux 7.1.13 (`boot116.img`, 21647360 байт,
 `febd86e749e9e7f6c86feb617867d9ec5cb420a30eb476de39ad6f50aa9578c6`), днём – #115 на Linux 7.1 (`boot115.img`, 21620736 байт,
 `fdb70e5857fa3617386c0ecc98694f7581e37f83f5d05b36a557b6ad5326a401`), с 25 по 26.12 – #114 (`boot114.img`, 21614592 байта, `5879225f9df29277…`), до него #112
 в образе `boot111r-gz-bd.img` (21616640 байт,
@@ -81,13 +83,13 @@
 #112 сверено побайтно: 30 из 30 файлов, а также `.config` и DTS
 ([kernel/README.md](kernel/README.md)).
 
-## 3. vendor: пересадки до graft12
+## 3. vendor: пересадки до graft13
 
 | | |
 |---|---|
-| файл | `vendor-graft12.img` (EROFS), 82 497 536 байт |
-| SHA-256 | `12a18f38951298823246c57408a039a1468912b4f10415fee017daf0e3a87463` |
-| записан | 26.12.2026, `installer/h96install.py` |
+| файл | `vendor-graft13.img` (EROFS), 82 497 536 байт |
+| SHA-256 | `39eedab2b87e9b6161e0e870c75b043ab38f4719ff15632a39fe27c9470b48cb` |
+| записан | 27.12.2026, `installer/h96install.py` |
 
 Этот vendor не собирался из AOSP целиком. Его получили цепочкой пересадок:
 файлы заменяли внутри готового образа с сохранением владельцев, прав и меток
@@ -101,6 +103,7 @@ SELinux. Основа — vendor от 12.09 (в нём включён Wi-Fi). П
 | graft10, 26.12 | 12 файлов: три библиотеки Codec2 (`358c15dc…`, `ac59b5d1…`, `0e979f6a…`), `media_codecs.xml`, композитор (APEX `86355a21…`), пять библиотек Mesa, `init.h96proplus.rc` и `bootwatchdog.sh` | [aosp-overlay/external/v4l2_codec2](aosp-overlay/external/v4l2_codec2), [aosp-patches](aosp-patches/series.json) `0022`–`0025`, `build/build-mesa.sh`, `device/h96proplus`. Оба файла init здесь длиннее публичных: на этой приставке остались строки прежней отладки |
 | graft11, 26.12 вечером | пять файлов: композитор (APEX `3ea38e28…`), две библиотеки Codec2 (`dfe0cefa…`, `37dea9b6…`), `fstab.emmc` и `init.h96proplus.rc`. Без монитора почти нет работы, вывод 4K по настройке, подкачка 1 ГиБ, реже закрываются программы. Служба `bootlogcat`, которая писала журнал на eMMC, больше не запускается | [aosp-patches](aosp-patches/series.json) `0026`, `0027`, оверлей `external/v4l2_codec2`, [device/h96proplus](device/h96proplus/). Прежний graft10: 82 493 440 байт, `15606f3b051915e86d22e974f456eb472684d12a897e39bfaabc424e6806888c` |
 | graft12, 26.12 к ночи | одна библиотека Mesa, `libgallium_dri.so` (`efaaf868…`): без видеопамяти Android не падает, а приставка засыпает | [aosp-patches](aosp-patches/series.json) `0031`, `build/build-mesa.sh`. Прежний graft11: 82 497 536 байт, `c52de7339ebbfd19c794a38f2439c7a085cc6065440fbad88dbdb65027c5fc34` |
+| graft13, 27.12 | `build.prop`: убраны две строки `persist.logd.logpersistd`, `tombstoned.max_tombstone_count` 5 вместо 50 | [device.mk](device/h96proplus/device.mk). Прежний graft12: 82 497 536 байт, `12a18f38951298823246c57408a039a1468912b4f10415fee017daf0e3a87463` |
 
 Публичная сборка собирает vendor из тех же исходников, а не пересадкой. Патчи
 `0020` и `0021` 10.10 нашлись в дереве сопровождающего неучтёнными. Попали ли
@@ -195,9 +198,12 @@ SmartTube Stable не установлен намеренно: у Beta и Stable
 | `device_config network_security CertificateTransparencyLogList__service_enabled` | `false` (с 26.12) | загрузка списка Certificate Transparency при старте оставляла задание, из-за которого приставка не засыпала | исправлено в самом менеджере загрузок (AOSP `0028`), настройка не нужна |
 
 Диагностика выключена: `debug.h96.cap` не задан, таймерное пробуждение
-`auto_wake_s=0`, динамическая отладка rc-core и ИК выключена. 25.12 добавлено
-свойство `persist.log.tag.C2IgbaBuffer=I`: одна отладочная строка на каждый кадр
-занимала больше половины журнала (в исходниках она убрана).
+`auto_wake_s=0`, динамическая отладка rc-core и ИК выключена.
+
+**Журналы урезаны по просьбе владельца (27.12)** командой `logs.sh small` из
+[tools/logs](tools/logs/logs.sh): только ошибки, 11 повторяющихся источников выключены совсем, трассировка и
+жалобы StrictMode выключены. Это свойства в /data. Вернуть всё – `logs.sh full`
+([INSTALL.md, «Журналы»](INSTALL.md#журналы)).
 
 ## 7. Что из этого повторяет публичная установка
 
@@ -206,7 +212,7 @@ SmartTube Stable не установлен намеренно: у Beta и Stable
 | загрузчик и env | стоковые плюс две переменные env (`saveenv`) | те же две переменные пишет последний шаг `h96install.py install` с бэкапом и сверкой CRC (с 29.11, **на железе не проверено**); вручную через UART — запасной путь ([INSTALL.md, раздел 10](INSTALL.md)) |
 | DTB | `4acdf708…` | тот же DTS, тот же DTB |
 | ядро | #118 (с позднего вечера 26.12) | #118, из того же ряда ([STATUS.md](STATUS.md)) |
-| vendor | пересадки до graft12 | чистая сборка из исходников, **на железе не запускалась** |
+| vendor | пересадки до graft13 | чистая сборка из исходников, **на железе не запускалась** |
 | system | пересадки на частную базу, внутри Google и Monet | чистая сборка: без Google, в образе MovieLauncher, патчи «Настроек» внутри. **На железе не запускалась** |
 | загрузочная анимация | есть | та же: [tools/bootanim](tools/bootanim/README.md) делает zip, `device.mk` кладёт его в `/system/media` (с 29.11, проверено сборкой, на железе — нет) |
 | лаунчер | Monet 1.0.76 в `/system/app` | `apps/h96apps.py install` ставит закреплённый Monet 1.1.10 в /data и делает его домашним экраном. MovieLauncher из образа остаётся запасным |
@@ -249,10 +255,10 @@ adb -s <адрес>:5555 shell 'uname -v; getprop ro.build.fingerprint
 adb -s <адрес>:5555 root
 adb -s <адрес>:5555 shell 'dd if=/dev/block/mmcblk1 bs=1048576 skip=836 count=32 2>/dev/null |
   head -c 16869376 | sha256sum'
-# ожидается cda6ef83743df11878705d7b47080b1931190f2cdb5e19e7c73d5e335ed7cc2a
+# ожидается d989f15fc46c93299f13efe7564acde5cc332826016a63939e7c6eb92aa48b0b
 adb -s <адрес>:5555 shell 'dd if=/dev/block/mmcblk1 bs=1048576 skip=108 count=79 2>/dev/null |
   head -c 82497536 | sha256sum'
-# ожидается 12a18f38951298823246c57408a039a1468912b4f10415fee017daf0e3a87463
+# ожидается 39eedab2b87e9b6161e0e870c75b043ab38f4719ff15632a39fe27c9470b48cb
 adb -s <адрес>:5555 shell 'for s in 40960 41216; do dd if=/dev/block/mmcblk1 bs=1024 skip=$s count=32 2>/dev/null |
   head -c 32428 | sha256sum; done'
 # ожидается дважды 4acdf708c66f8cc1699da3b0b98187b31c29de6c6343cc6829b667b0c28eac6a

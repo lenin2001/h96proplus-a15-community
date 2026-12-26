@@ -46,6 +46,10 @@ CMD="console=ttyAML0,115200 androidboot.hardware=h96proplus androidboot.fstab_su
 # driver refuses every Android frame (-22, two outputs of different sizes on one picture): the
 # screen stays black until the next restart. Android never used the AV jack.
 CMD="$CMD video=Composite-1:d"
+# quiet audit=0: as few messages as possible. The serial console gets errors only, and the kernel does not
+# write down every access that SELinux would refuse if it were enforced here (several a second). To look
+# for an error or to write a policy, take both out; dmesg has all other messages in any case.
+CMD="$CMD quiet audit=0"
 CMD="$CMD androidboot.selinux=permissive androidboot.serialno=h96emmc01 maxcpus=8"
 CMD="$CMD meson_gxbb_wdt.start_at_probe=1 meson_gxbb_wdt.timeout=60 watchdog.open_timeout=0"
 CMD="$CMD firmware_class.path=/vendor/firmware $PARTS"

@@ -22,6 +22,11 @@ cd "$(dirname "$0")" || exit 1
 HERE=$(pwd); APP=com.h96.dectest; DBG=/sys/kernel/debug
 [ -d $DBG/dri ] || mount -t debugfs none $DBG
 
+# on a box with short logs (tools/logs) our own lines would be missing: let them in while this runs
+TAGS="H96DEC V4L2Decoder V4L2Device RenderEngine drmhwc"
+for t in $TAGS; do eval "old_$t=\$(getprop log.tag.$t)"; setprop log.tag.$t V; done
+trap 'for t in $TAGS; do eval "setprop log.tag.$t \"\$old_$t\""; done' EXIT
+
 names() { case $1 in @*) cat "${1#@}" ;; *) echo "$1" ;; esac; }
 
 show() {        # show CLIP [more options for the test app]
